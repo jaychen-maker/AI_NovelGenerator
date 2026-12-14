@@ -315,12 +315,15 @@ class RunChaptersWorker(QThread):
 
     def __init__(self, project_dir: str, chapters: List[int], *,
                  provider: Optional[str] = None,
-                 roles: Optional[Dict[str, Any]] = None, parent=None) -> None:
+                 roles: Optional[Dict[str, Any]] = None,
+                 retrieval: Optional[Dict[str, Any]] = None,
+                 parent=None) -> None:
         super().__init__(parent)
         self.project_dir = project_dir
         self.chapters = [int(chapter) for chapter in chapters]
         self.provider = provider
         self.roles = roles
+        self.retrieval = retrieval
         self._cancel = False
 
     def cancel(self) -> None:
@@ -341,7 +344,8 @@ class RunChaptersWorker(QThread):
                 if provider is None and self.roles is None:
                     provider = default_provider(self.project_dir)
                 report = api.run(self.project_dir, chapters=[chapter],
-                                 provider=provider, resume=True, roles=self.roles)
+                                 provider=provider, resume=True, roles=self.roles,
+                                 retrieval=self.retrieval)
                 result = report.chapters[-1] if report.chapters else None
                 ok = bool(result and result.committed and not report.stopped_reason)
                 message = (result.message if result else "") or report.stopped_reason or ""

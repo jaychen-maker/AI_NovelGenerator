@@ -93,6 +93,11 @@ def validate_bible(project_dir: str) -> List[Dict[str, str]]:
     return _sb().validate_bible(load_bible_docs(project_dir))
 
 
+def validate_bible_docs(docs: Dict[str, Any]) -> List[Dict[str, str]]:
+    """保存前校验内存中的设定库，避免把坏结构写回盘。"""
+    return _sb().validate_bible(docs)
+
+
 # --------------------------------------------------------------------------- 构造器
 
 

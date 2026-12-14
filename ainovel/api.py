@@ -147,6 +147,7 @@ def run(
     on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
     seed_text: Optional[str] = None,
     roles: Optional[Dict[str, Any]] = None,
+    retrieval: Optional[Dict[str, Any]] = None,
 ) -> RunReport:
     store = ProjectStore(project_dir)
     if not store.exists():
@@ -155,7 +156,7 @@ def run(
     journal = Journal(store)
     router, lock = build_router(store, provider=provider, journal=journal,
                                 on_event=on_event, roles_config=roles)
-    runner = ChapterRunner(store, router, journal, policy_lock=lock)
+    runner = ChapterRunner(store, router, journal, policy_lock=lock, retrieval=retrieval)
 
     targets = _parse_chapters(chapters, store)
     report = RunReport(project_dir=store.root)
@@ -201,7 +202,8 @@ def run_stage(project_dir: str, stage: str, *, chapters: int = 3, words_per_chap
                       genre=genre, force=force, router=router)
 
 
-def build_context(project_dir: str, chapter: int, *, budget: Optional[int] = None) -> ContextPack:
+def build_context(project_dir: str, chapter: int, *, budget: Optional[int] = None,
+                  retrieval: Optional[Dict[str, Any]] = None) -> ContextPack:
     store = ProjectStore(project_dir)
     plan = store.chapter_plan(chapter)
     budget_obj = Budget.from_settings(store.settings())
@@ -212,8 +214,9 @@ def build_context(project_dir: str, chapter: int, *, budget: Optional[int] = Non
     from .retrieval import ensure_index, search
 
     projection = bible.project_state(store.root, max(0, chapter - 1))
-    ensure_index(store)
-    retrieved = search(store, build_query(plan, projection), chapter=chapter)
+    ensure_index(store, cfg_override=retrieval)
+    retrieved = search(store, build_query(plan, projection), chapter=chapter,
+                       cfg_override=retrieval)
     return _build(store, chapter, budget=budget_obj, plan=plan, retrieval=retrieved.hits)
 
 

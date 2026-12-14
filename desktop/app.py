@@ -33,6 +33,7 @@ from ainovel import api
 
 from . import __version__, theme
 from .command_palette import CommandPalette
+from .pages.bible import BiblePage
 from .pages.chapters import ChaptersPage
 from .pages.health import HealthPage
 from .pages.home import HomePage
@@ -119,15 +120,7 @@ class MainWindow(QMainWindow):
         self.pages: Dict[str, QWidget] = {
             "home": HomePage(self),
             "wizard": WizardPage(self),
-            "bible": PlaceholderPage(
-                "设定库",
-                "人物、关系、伏笔、世界观的独立结构化账本。",
-                [
-                    "人物卡与关系图编辑",
-                    "伏笔生命周期（埋设 / 推进 / 回收）",
-                    "硬规则与地点距离表",
-                ],
-            ),
+            "bible": BiblePage(self),
             "chapters": ChaptersPage(self),
             "workspace": WorkspacePage(self),
             "recap": RecapPage(self),
@@ -153,6 +146,7 @@ class MainWindow(QMainWindow):
         self.chapters_page: ChaptersPage = self.pages["chapters"]  # type: ignore[assignment]
         self.workspace: WorkspacePage = self.pages["workspace"]  # type: ignore[assignment]
         self.wizard_page: WizardPage = self.pages["wizard"]  # type: ignore[assignment]
+        self.bible_page: BiblePage = self.pages["bible"]  # type: ignore[assignment]
         self.settings_page: SettingsPage = self.pages["settings"]  # type: ignore[assignment]
         self.health_page: HealthPage = self.pages["health"]  # type: ignore[assignment]
         self.recap_page: RecapPage = self.pages["recap"]  # type: ignore[assignment]

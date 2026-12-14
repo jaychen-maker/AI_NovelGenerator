@@ -13,7 +13,10 @@ settings.retrieval.rerank.mode 设为 "llm" 即可，不需要改引擎。
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import urllib.request
 from typing import Any, Callable, Dict, List
 
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
@@ -63,9 +66,73 @@ class HybridReranker(Reranker):
         return ranked[:k]
 
 
+class LLMReranker(Reranker):
+    """用 OpenAI 兼容模型给召回块打分；任何失败都回退 hybrid。"""
+
+    name = "llm"
+
+    def __init__(self, config: Dict[str, Any]) -> None:
+        self.base_url = str(config.get("base_url") or "").strip()
+        self.model = str(config.get("model") or "").strip()
+        self.api_key = str(config.get("api_key") or "").strip()
+        if not self.api_key and config.get("api_key_env"):
+            self.api_key = os.environ.get(str(config["api_key_env"]), "").strip()
+        self.timeout = float(config.get("timeout") or 30)
+        self.fallback = HybridReranker(float(config.get("vector_weight") or 0.75))
+
+    def _endpoint(self) -> str:
+        base = self.base_url.rstrip("/")
+        if not base:
+            return ""
+        if not re.search(r"/v\d+$", base):
+            base += "/v1"
+        return base + "/chat/completions"
+
+    def rerank(self, query: str, hits: List[Dict[str, Any]], k: int) -> List[Dict[str, Any]]:
+        endpoint = self._endpoint()
+        if not endpoint or not self.model or not hits:
+            return self.fallback.rerank(query, hits, k)
+        passages = [
+            {"id": index, "text": str(hit.get("text") or "")[:240]}
+            for index, hit in enumerate(hits)
+        ]
+        prompt = (
+            "给下面每个片段与查询的相关性打分（0-1，只输出 JSON）。\n"
+            f"查询：{query}\n片段：{json.dumps(passages, ensure_ascii=False)}\n"
+            '输出格式：{"scores":[{"id":0,"score":0.8}]}'
+        )
+        payload = json.dumps({
+            "model": self.model,
+            "temperature": 0,
+            "messages": [{"role": "user", "content": prompt}],
+        }).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        request = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                body = json.loads(response.read().decode("utf-8", errors="replace"))
+            content = body["choices"][0]["message"]["content"]
+            data = json.loads(content[content.find("{"): content.rfind("}") + 1])
+            scores = {int(item["id"]): float(item["score"]) for item in data.get("scores") or []}
+            if not scores:
+                raise ValueError("empty scores")
+            ranked = [
+                {**hit, "llm_score": round(scores.get(index, 0.0), 4),
+                 "score": round(scores.get(index, 0.0), 6)}
+                for index, hit in enumerate(hits)
+            ]
+            ranked.sort(key=lambda item: item["score"], reverse=True)
+            return ranked[:k]
+        except Exception:
+            return self.fallback.rerank(query, hits, k)
+
+
 _RERANKERS: Dict[str, Callable[[Dict[str, Any]], Reranker]] = {
     "none": lambda _cfg: NoopReranker(),
     "hybrid": lambda cfg: HybridReranker(float(cfg.get("vector_weight") or 0.75)),
+    "llm": lambda cfg: LLMReranker(cfg),
 }
 
 

@@ -40,8 +40,11 @@ def _merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
     return merged
 
 
-def retrieval_config(store: ProjectStore) -> Dict[str, Any]:
-    return _merge(DEFAULT_RETRIEVAL, (store.settings() or {}).get("retrieval") or {})
+def retrieval_config(store: ProjectStore, override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    cfg = _merge(DEFAULT_RETRIEVAL, (store.settings() or {}).get("retrieval") or {})
+    if override:
+        cfg = _merge(cfg, override)
+    return cfg
 
 
 @dataclass
@@ -253,9 +256,10 @@ def _backend_counts(backend: BaseVectorBackend) -> Dict[str, int]:
 
 
 def index_chapter(store: ProjectStore, chapter: int, text: str,
-                  meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                  meta: Optional[Dict[str, Any]] = None,
+                  cfg_override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """同章先删后插，保证重复提交幂等。"""
-    cfg = retrieval_config(store)
+    cfg = retrieval_config(store, cfg_override)
     backend, backend_name, note = _open(store.paths.index_dir, cfg.get("backend") or "auto")
     if backend is None:
         if str(cfg.get("backend") or "").lower() == "keyword":
@@ -346,12 +350,13 @@ def delete_chapter_docs(store: ProjectStore, chapter: int) -> int:
     return backend.delete_chapter("chapters", chapter)
 
 
-def rebuild(store: ProjectStore, *, reason: str = "manual") -> Dict[str, Any]:
+def rebuild(store: ProjectStore, *, reason: str = "manual",
+            cfg_override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """全量重建：关键词索引 + 三个向量集合，并把签名写回 index/meta.json。"""
     from ..engine.indexer import rebuild_index
 
     store.ensure_layout()
-    cfg = retrieval_config(store)
+    cfg = retrieval_config(store, cfg_override)
     keyword = rebuild_index(store)
     backend, backend_name, note = _open(store.paths.index_dir, cfg.get("backend") or "auto")
     if backend is None:
@@ -451,9 +456,10 @@ def rebuild(store: ProjectStore, *, reason: str = "manual") -> Dict[str, Any]:
     }
 
 
-def ensure_index(store: ProjectStore, *, force: bool = False) -> Dict[str, Any]:
+def ensure_index(store: ProjectStore, *, force: bool = False,
+                 cfg_override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """校验签名；缺失/不一致时重建。返回当前后端与状态（不抛异常）。"""
-    cfg = retrieval_config(store)
+    cfg = retrieval_config(store, cfg_override)
     backend, backend_name, note = _open(store.paths.index_dir, cfg.get("backend") or "auto")
     if backend is None:
         _write_meta(store, {
@@ -476,7 +482,7 @@ def ensure_index(store: ProjectStore, *, force: bool = False) -> Dict[str, Any]:
     previous = meta.get("signature")
     if force or previous != signature:
         reason = "force" if force else ("signature_missing" if not previous else "signature_changed")
-        result = rebuild(store, reason=reason)
+        result = rebuild(store, reason=reason, cfg_override=cfg_override)
         result["rebuilt"] = True
         result["previous_signature"] = previous
         return result
@@ -494,10 +500,11 @@ def ensure_index(store: ProjectStore, *, force: bool = False) -> Dict[str, Any]:
 
 
 def _keyword_fallback(store: ProjectStore, query: str, chapter: int, k: int,
-                      degraded: List[str], reason: str) -> RetrievalResult:
+                      degraded: List[str], reason: str,
+                      cfg_override: Optional[Dict[str, Any]] = None) -> RetrievalResult:
     from ..engine.indexer import search_index
 
-    cfg = retrieval_config(store)
+    cfg = retrieval_config(store, cfg_override)
     hits = search_index(store, query, chapter=chapter, k=k,
                         max_per_chapter=int(cfg.get("max_per_chapter") or 2))
     for hit in hits:
@@ -510,9 +517,10 @@ def _keyword_fallback(store: ProjectStore, query: str, chapter: int, k: int,
 
 def search(store: ProjectStore, query: str, *, chapter: int, k: Optional[int] = None,
            collections: Optional[Iterable[str]] = None,
-           use_rerank: bool = True) -> RetrievalResult:
+           use_rerank: bool = True,
+           cfg_override: Optional[Dict[str, Any]] = None) -> RetrievalResult:
     """先走向量检索；后端不可用、索引过期或嵌入失败时回退关键词。"""
-    cfg = retrieval_config(store)
+    cfg = retrieval_config(store, cfg_override)
     k = int(k or cfg.get("query_k") or 6)
     targets = tuple(collections or COLLECTIONS)
     if not (query or "").strip():
@@ -520,11 +528,11 @@ def search(store: ProjectStore, query: str, *, chapter: int, k: Optional[int] = 
 
     backend, backend_name, note = _open(store.paths.index_dir, cfg.get("backend") or "auto")
     if backend is None:
-        return _keyword_fallback(store, query, chapter, k, [], note or "向量后端不可用")
+        return _keyword_fallback(store, query, chapter, k, [], note or "向量后端不可用", cfg_override)
 
     embedder, info, embed_reason = _embed(store, cfg)
     if embedder is None:
-        return _keyword_fallback(store, query, chapter, k, [], embed_reason or "嵌入不可用")
+        return _keyword_fallback(store, query, chapter, k, [], embed_reason or "嵌入不可用", cfg_override)
 
     meta = read_meta(store)
     signature = expected_signature(store, backend_name, info, cfg)
@@ -532,13 +540,14 @@ def search(store: ProjectStore, query: str, *, chapter: int, k: Optional[int] = 
         return _keyword_fallback(
             store, query, chapter, k, [],
             "index_stale：索引签名与当前嵌入/后端不一致，已回退关键词（下次 ensure_index 会重建）",
+            cfg_override,
         )
 
     try:
         vector = embedder.embed_query(query)
     except Exception as error:
         return _keyword_fallback(store, query, chapter, k, [],
-                                 f"embed_query_failed：{type(error).__name__}: {error}")
+                                 f"embed_query_failed：{type(error).__name__}: {error}", cfg_override)
 
     hits: List[Dict[str, Any]] = []
     degraded: List[str] = []
@@ -568,7 +577,7 @@ def search(store: ProjectStore, query: str, *, chapter: int, k: Optional[int] = 
 
     if not hits:
         return _keyword_fallback(store, query, chapter, k, degraded,
-                                 "vector_no_hits：向量检索无命中，已用关键词补召")
+                                 "vector_no_hits：向量检索无命中，已用关键词补召", cfg_override)
 
     reranker = build_reranker(cfg.get("rerank") or {}) if use_rerank else NoopReranker()
     ranked = reranker.rerank(query, hits, max(k * 2, 8))
@@ -588,8 +597,9 @@ def search(store: ProjectStore, query: str, *, chapter: int, k: Optional[int] = 
                            degraded=degraded, rerank=reranker.name, k=k)
 
 
-def index_status(store: ProjectStore) -> Dict[str, Any]:
-    cfg = retrieval_config(store)
+def index_status(store: ProjectStore,
+                 cfg_override: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    cfg = retrieval_config(store, cfg_override)
     meta = read_meta(store)
     vector = meta.get("vector") or {}
     return {

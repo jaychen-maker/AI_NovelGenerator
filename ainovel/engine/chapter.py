@@ -69,12 +69,14 @@ class ChapterRunner:
         policy_lock: Optional[ChapterPolicyLock] = None,
         settings: Optional[Dict[str, Any]] = None,
         style_profile: Optional[Dict[str, Any]] = None,
+        retrieval: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.store = store
         self.router = router
         self.journal = journal or Journal(store)
         self.settings = settings or store.settings()
         self.style_profile = style_profile if style_profile is not None else (store.style_profile() or {})
+        self.retrieval = retrieval
         self.policy_lock = policy_lock or router.policy_lock
         if getattr(self.policy_lock, "_persist", None) is None:
             self.policy_lock.set_persist(self._persist_policy_local)
@@ -194,8 +196,9 @@ class ChapterRunner:
 
         if self._retrieval_ready is None:
             # 签名不一致会触发显式重建；失败只降级，不阻断写作
-            self._retrieval_ready = ensure_retrieval_index(self.store)
-        retrieved = retrieval_search(self.store, build_query(plan_row, projection), chapter=chapter)
+            self._retrieval_ready = ensure_retrieval_index(self.store, cfg_override=self.retrieval)
+        retrieved = retrieval_search(self.store, build_query(plan_row, projection), chapter=chapter,
+                                     cfg_override=self.retrieval)
         pack = build_context(
             self.store,
             chapter,
@@ -218,7 +221,7 @@ class ChapterRunner:
                 "backend": (self._retrieval_ready or {}).get("backend"),
                 "signature": (self._retrieval_ready or {}).get("signature"),
                 "rebuilt": (self._retrieval_ready or {}).get("rebuilt"),
-                "collections": (retrieval_index_status(self.store) or {}).get("collections"),
+                "collections": (retrieval_index_status(self.store, cfg_override=self.retrieval) or {}).get("collections"),
             },
         }
         atomic_write_json(self.store.paths.p("drafts", f"{chapter:04d}.context.json"), manifest)
@@ -520,7 +523,7 @@ class ChapterRunner:
             "cast": plan_row.get("characters_involved") or [],
             "scene": plan_row.get("location"),
             "title": plan_row.get("title"),
-        })
+        }, cfg_override=self.retrieval)
         if not vector_info.get("ok"):
             degraded.append(f"vector_index_degraded：{str(vector_info.get('reason') or '')[:100]}")
 

@@ -219,3 +219,56 @@ def engine_roles_config(config: Dict[str, Any]) -> Dict[str, Any]:
 
 def find_role(config: Dict[str, Any], key: str) -> Dict[str, Any]:
     return normalize_role((config.get("roles") or {}).get(key) or _default_role(key))
+
+
+def retrieval_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
+    """把嵌入 / 重排角色链转成检索层覆盖配置。
+
+    - 嵌入：hash 直连；ollama / lmstudio / openai 等走仓库 embedding_adapters；
+    - 重排：none / hybrid 直接用本地实现；LLM 服务走 `llm` 重排（失败回退 hybrid）。
+    """
+    embedding = find_role(config, "embedding")
+    provider = str(embedding.get("provider") or "hash")
+    if provider == "hash":
+        embedding_cfg = {
+            "provider": "hash",
+            "model": embedding.get("model") or "hash-256",
+            "dim": int(embedding.get("dim") or 0) or None,
+        }
+    else:
+        interface = {
+            "ollama": "ollama",
+            "lmstudio": "ml studio",
+            "openai": "openai",
+            "vllm": "openai",
+            "custom": "openai",
+            "repo": "openai",
+        }.get(provider, "openai")
+        embedding_cfg = {
+            "provider": "repo",
+            "interface_format": interface,
+            "base_url": embedding.get("base_url") or "",
+            "model": embedding.get("model") or "",
+            "api_key": embedding.get("api_key") or "",
+            "api_key_env": embedding.get("api_key_env") or "",
+        }
+    embedding_cfg = {key: value for key, value in embedding_cfg.items() if value not in (None, "")}
+
+    reranker = find_role(config, "reranker")
+    rerank_provider = str(reranker.get("provider") or "none")
+    if rerank_provider == "none":
+        rerank_cfg = {"mode": "none", "enabled": False}
+    elif rerank_provider == "hybrid":
+        rerank_cfg = {"mode": "hybrid", "enabled": True, "vector_weight": 0.75}
+    else:
+        rerank_cfg = {
+            "mode": "llm",
+            "enabled": True,
+            "provider": rerank_provider,
+            "base_url": reranker.get("base_url") or "",
+            "model": reranker.get("model") or "",
+            "api_key": reranker.get("api_key") or "",
+            "api_key_env": reranker.get("api_key_env") or "",
+            "timeout": reranker.get("timeout") or 30,
+        }
+    return {"embedding": embedding_cfg, "rerank": rerank_cfg}
