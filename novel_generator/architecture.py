@@ -23,7 +23,8 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     datefmt='%Y-%m-%d %H:%M:%S'
 )
-from utils import clear_file_content, save_string_to_txt
+from utils import clear_file_content, save_string_to_txt, read_file
+from novel_generator.story_bible import bootstrap_story_bible
 
 def load_partial_architecture_data(filepath: str) -> dict:
     """
@@ -127,8 +128,19 @@ def Novel_architecture_generate(
         save_partial_architecture_data(filepath, partial_data)
     else:
         logging.info("Step2 already done. Skipping...")
-    # 生成初始角色状态
-    if "character_dynamics_result" in partial_data and "character_state_result" not in partial_data:
+    # 生成初始角色状态：已有状态说明这本书正在写，绝不覆盖
+    character_state_file = os.path.join(filepath, "character_state.txt")
+    existing_character_state = read_file(character_state_file).strip()
+    if existing_character_state:
+        partial_data["character_state_result"] = existing_character_state
+        logging.info("character_state.txt already exists. Keep it and skip regeneration (no overwrite).")
+    elif "character_state_result" in partial_data:
+        # 文件被误删但阶段性数据还在：直接恢复，不再调用模型
+        character_state_init = partial_data["character_state_result"]
+        clear_file_content(character_state_file)
+        save_string_to_txt(character_state_init, character_state_file)
+        logging.info("Restored character_state.txt from partial_architecture.json.")
+    elif "character_dynamics_result" in partial_data:
         logging.info("Generating initial character state from character dynamics ...")
         prompt_char_state_init = create_character_state_prompt.format(
             character_dynamics=partial_data["character_dynamics_result"].strip()
@@ -139,7 +151,6 @@ def Novel_architecture_generate(
             save_partial_architecture_data(filepath, partial_data)
             return
         partial_data["character_state_result"] = character_state_init
-        character_state_file = os.path.join(filepath, "character_state.txt")
         clear_file_content(character_state_file)
         save_string_to_txt(character_state_init, character_state_file)
         save_partial_architecture_data(filepath, partial_data)
@@ -201,6 +212,22 @@ def Novel_architecture_generate(
     clear_file_content(arch_file)
     save_string_to_txt(final_content, arch_file)
     logging.info("Novel_architecture.txt has been generated successfully.")
+
+    # 生成/迁移 story_bible 设定库；已存在则跳过，避免覆盖正在写作的项目
+    try:
+        bible_result = bootstrap_story_bible(
+            filepath=filepath,
+            architecture_text=final_content,
+            character_state_text=read_file(character_state_file),
+            directory_text=read_file(os.path.join(filepath, "Novel_directory.txt")),
+        )
+        if bible_result.get("created"):
+            logging.info(f"story_bible bootstrapped: {bible_result.get('counts')}")
+        else:
+            logging.info(f"story_bible not bootstrapped: {bible_result.get('reason')}")
+    except Exception as e:
+        # 设定库失败不应阻断架构生成
+        logging.warning(f"story_bible bootstrap failed, architecture generation continues: {e}")
 
     partial_arch_file = os.path.join(filepath, "partial_architecture.json")
     if os.path.exists(partial_arch_file):
