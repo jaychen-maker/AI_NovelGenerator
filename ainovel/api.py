@@ -86,9 +86,13 @@ def build_router(
     provider: Optional[str] = None,
     journal: Optional[Journal] = None,
     on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    roles_config: Optional[Dict[str, Any]] = None,
 ) -> tuple:
-    """构造路由器 + 本章切本地的锁（锁会把状态写回 chapter state）。"""
-    roles = store.roles_config() or default_roles()
+    """构造路由器 + 本章切本地的锁（锁会把状态写回 chapter state）。
+
+    `roles_config` 供桌面端把用户配置的角色链接入引擎；None 时读项目内配置。
+    """
+    roles = roles_config or store.roles_config() or default_roles()
     roles = _apply_provider_override(roles, provider)
 
     def persist(chapter: int, role: str) -> None:
@@ -142,13 +146,15 @@ def run(
     guidance: str = "",
     on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
     seed_text: Optional[str] = None,
+    roles: Optional[Dict[str, Any]] = None,
 ) -> RunReport:
     store = ProjectStore(project_dir)
     if not store.exists():
         create_project(store.root, seed_text or DEFAULT_SEED, provider=provider or "mock")
     store.ensure_layout()
     journal = Journal(store)
-    router, lock = build_router(store, provider=provider, journal=journal, on_event=on_event)
+    router, lock = build_router(store, provider=provider, journal=journal,
+                                on_event=on_event, roles_config=roles)
     runner = ChapterRunner(store, router, journal, policy_lock=lock)
 
     targets = _parse_chapters(chapters, store)
@@ -177,16 +183,20 @@ def run(
 
 def run_stage(project_dir: str, stage: str, *, chapters: int = 3, words_per_chapter: int = 1200,
               genre: str = "悬疑", force: bool = False,
-              provider: Optional[str] = None, use_llm: bool = True) -> Dict[str, Any]:
+              provider: Optional[str] = None, use_llm: bool = True,
+              roles: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """单阶段重跑。use_llm=False 时只走确定性模板（离线/无密钥）。"""
     store = ProjectStore(project_dir)
     if not store.exists():
         raise ProjectError(f"项目不存在：{store.root}")
     router = None
     if use_llm:
-        effective = provider or ("mock" if store.load().get("provider") == "mock" else None)
+        effective = provider
+        if effective is None and roles is None and store.load().get("provider") == "mock":
+            effective = "mock"
         journal = Journal(store)
-        router, _lock = build_router(store, provider=effective, journal=journal)
+        router, _lock = build_router(store, provider=effective, journal=journal,
+                                     roles_config=roles)
     return _run_stage(store, stage, chapters=chapters, words_per_chapter=words_per_chapter,
                       genre=genre, force=force, router=router)
 

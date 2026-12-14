@@ -34,10 +34,14 @@ from ainovel import api
 from . import __version__, theme
 from .command_palette import CommandPalette
 from .pages.chapters import ChaptersPage
+from .pages.health import HealthPage
 from .pages.home import HomePage
 from .pages.placeholder import PlaceholderPage
+from .pages.recap import RecapPage
+from .pages.settings import SettingsPage
+from .pages.wizard import WizardPage
 from .pages.workspace import WorkspacePage
-from .services import engine_bridge
+from .services import engine_bridge, user_config
 
 NAV_ITEMS = (
     ("home", "首页"),
@@ -55,11 +59,13 @@ NAV_ITEMS = (
 class MainWindow(QMainWindow):
     project_opened = Signal(str)
 
-    def __init__(self, app: Optional[QApplication] = None, *, theme_mode: str = "dark") -> None:
+    def __init__(self, app: Optional[QApplication] = None, *, theme_mode: str = "") -> None:
         super().__init__()
         self.app = app or QApplication.instance()
         self.project_dir: Optional[str] = None
-        self.theme_mode = theme_mode if theme_mode in theme.THEMES else "dark"
+        self.user_config = user_config.load()
+        preferred = theme_mode or (self.user_config.get("ui") or {}).get("theme") or "dark"
+        self.theme_mode = preferred if preferred in theme.THEMES else "dark"
         self.setWindowTitle(f"AINovel Desktop v{__version__}")
         self.resize(1360, 860)
 
@@ -112,15 +118,7 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.pages: Dict[str, QWidget] = {
             "home": HomePage(self),
-            "wizard": PlaceholderPage(
-                "向导",
-                "反向扩写六阶段：种子 → 梗概 → 人物 → 世界观 → 分卷详纲 → 章表。",
-                [
-                    "逐阶段生成与编辑（复用 outline/*.json）",
-                    "单阶段重跑与差异对比",
-                    "把定稿大纲一键写入设定库",
-                ],
-            ),
+            "wizard": WizardPage(self),
             "bible": PlaceholderPage(
                 "设定库",
                 "人物、关系、伏笔、世界观的独立结构化账本。",
@@ -132,24 +130,8 @@ class MainWindow(QMainWindow):
             ),
             "chapters": ChaptersPage(self),
             "workspace": WorkspacePage(self),
-            "recap": PlaceholderPage(
-                "前情回顾",
-                "L0 章摘要 → L1 五章 → L2 十章 → L3 卷摘要。",
-                [
-                    "分层摘要浏览与 stale 标记",
-                    "手工重算某一层",
-                    "按章 / 卷检索历史事件",
-                ],
-            ),
-            "health": PlaceholderPage(
-                "体检中心",
-                "一致性规则、文风规则、LLM 评审与 AI 味评分。",
-                [
-                    "全书体检报告与问题定位",
-                    "按严重度筛选、跳转写作台",
-                    "两轮去 AI 味闭环的指标趋势",
-                ],
-            ),
+            "recap": RecapPage(self),
+            "health": HealthPage(self),
             "history": PlaceholderPage(
                 "版本历史",
                 "草稿、终稿与部分片段的时间线。",
@@ -159,15 +141,7 @@ class MainWindow(QMainWindow):
                     "对比两次批量重跑的结果",
                 ],
             ),
-            "settings": PlaceholderPage(
-                "设置",
-                "模型链、检索后端、文风阈值与主题。",
-                [
-                    "按角色配置模型与降级链",
-                    "检索后端 / 嵌入 / 重排",
-                    "风格阈值与主题偏好（当前主题按钮已可用）",
-                ],
-            ),
+            "settings": SettingsPage(self),
         }
         for key, _label in NAV_ITEMS:
             self.stack.addWidget(self.pages[key])
@@ -178,6 +152,10 @@ class MainWindow(QMainWindow):
 
         self.chapters_page: ChaptersPage = self.pages["chapters"]  # type: ignore[assignment]
         self.workspace: WorkspacePage = self.pages["workspace"]  # type: ignore[assignment]
+        self.wizard_page: WizardPage = self.pages["wizard"]  # type: ignore[assignment]
+        self.settings_page: SettingsPage = self.pages["settings"]  # type: ignore[assignment]
+        self.health_page: HealthPage = self.pages["health"]  # type: ignore[assignment]
+        self.recap_page: RecapPage = self.pages["recap"]  # type: ignore[assignment]
 
         self._shortcuts = []
         for sequence in ("Ctrl+K", "Meta+K"):
@@ -264,8 +242,13 @@ class MainWindow(QMainWindow):
         return self.chapters_page.request_rerun([pending[0]["chapter"]], confirm=False)
 
     # ------------------------------------------------------------------ 主题 / 命令面板
+    def persist_user_config(self) -> str:
+        self.user_config.setdefault("ui", {})["theme"] = self.theme_mode
+        return user_config.save(self.user_config)
+
     def toggle_theme(self) -> str:
         self.theme_mode = "light" if self.theme_mode == "dark" else "dark"
+        self.user_config.setdefault("ui", {})["theme"] = self.theme_mode
         if self.app is not None:
             theme.apply_theme(self.app, self.theme_mode)
         self.workspace.refresh_highlights()
@@ -294,6 +277,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         self.workspace.shutdown()
         self.chapters_page.shutdown()
+        self.wizard_page.shutdown()
         super().closeEvent(event)
 
 
@@ -301,8 +285,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     app = QApplication.instance() or QApplication(list(argv) if argv is not None else sys.argv)
     app.setApplicationName("AINovel")
     app.setOrganizationName("AINovel")
-    mode = os.environ.get("AINOVEL_THEME", "dark")
-    window = MainWindow(app, theme_mode=mode)
+    window = MainWindow(app)
     window.show()
     return int(app.exec())
 

@@ -75,6 +75,7 @@ class RoleRouter:
         self.on_event = on_event
         self.retry_delay = retry_delay
         self.max_attempts = int(config.get("max_attempts_per_binding") or 2)
+        self.lock_local_after_policy = bool(config.get("lock_local_after_policy", True))
         self.calls: List[Dict[str, Any]] = []
 
     # ------------------------------------------------------------------ 内部
@@ -160,8 +161,10 @@ class RoleRouter:
                     last_error = error
                     self._record_failure(binding, request, error, attempt)
                     if error.kind == KIND_POLICY:
-                        # 只锁本章；不重试同一云端，直接切到链上第一条本地 binding
-                        self.policy_lock.lock(request.chapter, request.role)
+                        # 只锁本章；不重试同一云端，直接切到链上第一条本地 binding。
+                        # 用户可在设置里关闭「审查时自动切本地」：本次调用仍切本地，但不锁定后续步骤。
+                        if self.lock_local_after_policy:
+                            self.policy_lock.lock(request.chapter, request.role)
                         local_rest = [b for b in bindings[index + 1:] if b.local]
                         self._emit(
                             "fallback",

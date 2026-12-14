@@ -42,6 +42,7 @@ class WorkspacePage(QWidget):
         self._issues: List[Dict[str, Any]] = []
         self._worker: engine_bridge.MockStreamWorker | None = None
         self._stream_text = ""
+        self.focused_paragraph: int | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
@@ -202,6 +203,21 @@ class WorkspacePage(QWidget):
         cursor.setPosition(int(start))
         self.editor.setTextCursor(cursor)
         self.editor.ensureCursorVisible()
+
+    def focus_paragraph(self, paragraph: int) -> bool:
+        """把光标定位到第 N 段（从 0 开始），供体检中心跳转。"""
+        if not isinstance(paragraph, int):
+            return False
+        paragraphs = split_paragraphs(self.editor.toPlainText())
+        if paragraph < 0 or paragraph >= len(paragraphs):
+            return False
+        start, _end, _para = paragraphs[paragraph]
+        cursor = QTextCursor(self.editor.document())
+        cursor.setPosition(int(start))
+        self.editor.setTextCursor(cursor)
+        self.editor.ensureCursorVisible()
+        self.focused_paragraph = paragraph
+        return True
 
     def refresh_highlights(self) -> None:
         self._highlight_issues(self.editor.toPlainText(), self._issues)

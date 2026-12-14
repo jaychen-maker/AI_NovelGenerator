@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..services import engine_bridge
+from ..services import engine_bridge, user_config
 from ..widgets import page_header
 
 STATUS_LABELS = {
@@ -165,7 +165,12 @@ class ChaptersPage(QWidget):
         self.retry_btn.setEnabled(False)
         self.status_label.setText(f"正在重跑第 {', '.join(str(ch) for ch in targets)} 章…")
 
-        worker = engine_bridge.RunChaptersWorker(project_dir, targets)
+        config = self.window.user_config
+        offline = user_config.is_offline(config)
+        provider = engine_bridge.default_provider(project_dir) if offline else None
+        roles = None if offline else user_config.engine_roles_config(config)
+
+        worker = engine_bridge.RunChaptersWorker(project_dir, targets, provider=provider, roles=roles)
         worker.chapter_done.connect(self._on_chapter_done)
         worker.finished_all.connect(self._on_finished)
         self._worker = worker

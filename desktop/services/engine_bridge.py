@@ -12,15 +12,22 @@
 from __future__ import annotations
 
 import os
+import urllib.error
+import urllib.request
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from PySide6.QtCore import QThread, Signal
 
 from ainovel import api
+from ainovel.llm.roles import default_style_profile
+from ainovel.quality import rules as rule_checks
+from ainovel.quality import style as style_checks
+from ainovel.store import bible
 from ainovel.store.project import ProjectStore
-from ainovel.util import atomic_write_text, count_cjk_words, read_text
+from ainovel.util import atomic_write_text, count_cjk_words, read_json, read_text, sha1_of
 
 BATCH_LIMIT = 3
+SEVERITY_ORDER = {"blocker": 0, "major": 1, "minor": 2}
 
 
 # --------------------------------------------------------------------------- 同步查询
@@ -101,6 +108,147 @@ def plan_for(project_dir: str, chapter: int) -> Dict[str, Any]:
     return ProjectStore(project_dir).chapter_plan(chapter)
 
 
+# --------------------------------------------------------------------------- 体检 / 前情
+
+
+def _issue_key(chapter: int, issue: Dict[str, Any]) -> str:
+    return sha1_of(chapter, issue.get("code"), issue.get("paragraph"),
+                   (issue.get("message") or "")[:60])[:16]
+
+
+def health_report(project_dir: str, ignored: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+    """全书规则 + 文风体检；不调用模型，按严重度排序并带段落定位。"""
+    store = ProjectStore(project_dir)
+    plans = store.chapter_plans()
+    profile = store.style_profile() or default_style_profile()
+    ignored_keys = set(ignored or [])
+    items: List[Dict[str, Any]] = []
+    scanned = 0
+    for chapter in sorted(plans):
+        text = read_text(store.paths.final_md(chapter)).strip() or \
+            read_text(store.paths.draft_md(chapter)).strip()
+        if not text:
+            continue
+        scanned += 1
+        projection = bible.project_state(store.root, max(0, chapter - 1))
+        issues = rule_checks.check_rules(
+            text=text, chapter=chapter, plan=plans[chapter],
+            projection=projection, prev_plan=plans.get(chapter - 1),
+        )
+        for issue in style_checks.check_style(text, profile):
+            issue.chapter = chapter
+            issues.append(issue)
+        for issue in issues:
+            data = issue.to_dict()
+            data["chapter"] = chapter
+            data["key"] = _issue_key(chapter, data)
+            data["ignored"] = data["key"] in ignored_keys
+            items.append(data)
+
+    items.sort(key=lambda item: (
+        SEVERITY_ORDER.get(item.get("severity"), 3),
+        int(item.get("chapter") or 0),
+        item.get("paragraph") if item.get("paragraph") is not None else 9999,
+    ))
+    by_severity = {key: 0 for key in SEVERITY_ORDER}
+    for item in items:
+        by_severity[item.get("severity", "minor")] = by_severity.get(item.get("severity", "minor"), 0) + 1
+    return {
+        "items": items,
+        "scanned_chapters": scanned,
+        "ignored_count": sum(1 for item in items if item.get("ignored")),
+        "by_severity": by_severity,
+    }
+
+
+def recap_blocks(project_dir: str) -> Dict[str, Any]:
+    """读取 L0–L3 摘要文件，供前情回顾页按层级浏览。"""
+    store = ProjectStore(project_dir)
+    levels: Dict[str, List[Dict[str, Any]]] = {"L0": [], "L1": [], "L2": [], "L3": []}
+
+    def _add(level: str, path: str, label: str) -> None:
+        doc = read_json(path, None)
+        if not isinstance(doc, dict):
+            return
+        rng = doc.get("range") or []
+        levels[level].append({
+            "level": level,
+            "label": label,
+            "range": rng,
+            "summary": doc.get("summary") or "",
+            "events": doc.get("events") or [],
+            "open_threads": doc.get("open_threads") or [],
+            "stale": bool(doc.get("stale")),
+            "stale_reason": doc.get("stale_reason") or "",
+            "revision": doc.get("revision") or 1,
+            "updated_at": doc.get("updated_at") or doc.get("created_at") or "",
+            "path": path,
+        })
+
+    chapters_dir = store.paths.p("summaries", "chapters")
+    if os.path.isdir(chapters_dir):
+        for name in sorted(os.listdir(chapters_dir)):
+            if name.endswith(".json"):
+                chapter = int(name[:4]) if name[:4].isdigit() else 0
+                _add("L0", os.path.join(chapters_dir, name), f"第 {chapter:03d} 章")
+    for level, sub in (("L1", "blocks5"), ("L2", "blocks10")):
+        directory = store.paths.p("summaries", sub)
+        if not os.path.isdir(directory):
+            continue
+        for name in sorted(os.listdir(directory)):
+            if not name.endswith(".json"):
+                continue
+            stem = name[:-5]
+            label = f"第 {stem.replace('-', '–')} 章" if "-" in stem else stem
+            _add(level, os.path.join(directory, name), label)
+    volumes_dir = store.paths.p("summaries", "volumes")
+    if os.path.isdir(volumes_dir):
+        for name in sorted(os.listdir(volumes_dir)):
+            if not name.endswith(".json"):
+                continue
+            doc = read_json(os.path.join(volumes_dir, name), {}) or {}
+            title = ((doc.get("volume") or {}).get("title") or name[:-5])
+            _add("L3", os.path.join(volumes_dir, name), str(title))
+
+    for level in levels:
+        levels[level].sort(key=lambda item: (
+            int((item.get("range") or [0])[0] or 0), item.get("label") or ""
+        ))
+    return {"levels": levels, "counts": {level: len(items) for level, items in levels.items()}}
+
+
+# --------------------------------------------------------------------------- 设置连通性
+
+
+def test_connection(role: Dict[str, Any]) -> Tuple[bool, str]:
+    """测试 OpenAI 兼容服务的 /models；mock/hash/none 等本地实现直接通过。"""
+    provider = str((role or {}).get("provider") or "mock")
+    if provider in ("mock", "hash", "none", "hybrid", "repo"):
+        return True, f"{provider} 为本地实现，无需联网"
+    base_url = str((role or {}).get("base_url") or "").strip()
+    if not base_url:
+        return False, "缺少 base_url"
+    if provider == "ollama" and "/v1" not in base_url.rstrip("/"):
+        url = base_url.rstrip("/") + "/api/tags"
+    else:
+        url = base_url.rstrip("/") + "/models"
+    headers = {"Accept": "application/json"}
+    api_key = str((role or {}).get("api_key") or "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=4) as response:
+            body = response.read(300).decode("utf-8", errors="replace")
+            return True, f"HTTP {response.status} · {url} · {body[:120]}"
+    except urllib.error.HTTPError as error:
+        body = error.read(200).decode("utf-8", errors="replace")
+        return False, f"HTTP {error.code} · {url} · {body[:120]}"
+    except Exception as error:
+        return False, f"{type(error).__name__}: {error}（{url}）"
+
+
+
 # --------------------------------------------------------------------------- 流式占位
 
 
@@ -166,11 +314,13 @@ class RunChaptersWorker(QThread):
     finished_all = Signal(dict)
 
     def __init__(self, project_dir: str, chapters: List[int], *,
-                 provider: Optional[str] = None, parent=None) -> None:
+                 provider: Optional[str] = None,
+                 roles: Optional[Dict[str, Any]] = None, parent=None) -> None:
         super().__init__(parent)
         self.project_dir = project_dir
         self.chapters = [int(chapter) for chapter in chapters]
         self.provider = provider
+        self.roles = roles
         self._cancel = False
 
     def cancel(self) -> None:
@@ -187,9 +337,11 @@ class RunChaptersWorker(QThread):
             ok = False
             message = ""
             try:
+                provider = self.provider
+                if provider is None and self.roles is None:
+                    provider = default_provider(self.project_dir)
                 report = api.run(self.project_dir, chapters=[chapter],
-                                 provider=self.provider or default_provider(self.project_dir),
-                                 resume=True)
+                                 provider=provider, resume=True, roles=self.roles)
                 result = report.chapters[-1] if report.chapters else None
                 ok = bool(result and result.committed and not report.stopped_reason)
                 message = (result.message if result else "") or report.stopped_reason or ""

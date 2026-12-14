@@ -61,6 +61,23 @@ def test_policy_blocked_switches_to_local_and_locks_chapter(store):
     assert new_calls[0]["binding"] == "mock-cloud"
 
 
+def test_policy_switch_without_lock_when_disabled(store):
+    roles = dual_binding_roles()
+    roles["lock_local_after_policy"] = False
+    events = []
+    runner, _cloud, local, _ = _runner_with_bindings(
+        store, events, cloud_failures={"draft": ["policy_blocked"]}, roles=roles,
+    )
+
+    result = runner.run(1)
+
+    assert result.committed is True
+    assert result.policy_local is False, "关闭开关后本次切本地，但不锁定本章"
+    assert store.chapter_state(1)["policy_local"] is False
+    assert any(call["task"] == "draft" for call in local.calls)
+    assert any(event.get("type") == "fallback" for event in events)
+
+
 def test_policy_blocked_without_local_raises(store):
     roles = dual_binding_roles()
     for role in roles["roles"]:
