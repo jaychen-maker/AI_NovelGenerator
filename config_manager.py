@@ -69,7 +69,7 @@ def create_config(config_file: str) -> dict:
         "topic": "",
         "genre": "",
         "num_chapters": 0,
-        "word_number": 0,
+        "word_number": 3000,
         "filepath": "",
         "chapter_num": "120",
         "user_guidance": "",
