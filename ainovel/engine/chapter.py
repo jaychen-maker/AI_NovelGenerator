@@ -1,0 +1,661 @@
+# ainovel/engine/chapter.py
+# -*- coding: utf-8 -*-
+"""单章闭环：context → plan → draft → rule_check → audit → revise → commit。
+
+关键约束：
+- 草稿 drafts/NNNN.draft.md 与终稿 chapters/NNNN.md 分离，只有 commit 成功才写终稿；
+- 每一步落盘 state（输入哈希 + 产物），同一输入复用产物，支持章级断点续跑；
+- 修订只改问题段落（span），改完重跑规则与文风检查，最多 2 轮；
+- commit 是小型 saga：终稿 → 抽取增量 → 账本 → 摘要 → 索引 → 进度，任一步失败不留半成品；
+- 重复 commit 不覆盖账本：delta 内容相同视为幂等，不同则写 conflicts/ 并保留旧账本。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from ..context.assembler import build_context
+from ..domain import AuditReport, ChapterResult, ContextPack, Issue, LLMRequest
+from ..errors import (
+    InvalidJSONError,
+    LLMError,
+    PolicyBlockedError,
+)
+from ..llm.budget import Budget
+from ..llm.router import ChapterPolicyLock, RoleRouter
+from ..prompts import templates
+from ..quality import rules as rule_checks
+from ..quality import style as style_checks
+from ..quality.reviser import apply_revisions, issues_for_revision, revision_blocks
+from ..store import bible, summaries
+from ..store.journal import Journal
+from ..store.project import ProjectStore
+from ..util import (
+    atomic_write_json,
+    atomic_write_text,
+    count_cjk_words,
+    ensure_dir,
+    estimate_tokens,
+    first_json_object,
+    now_iso,
+    read_json,
+    read_text,
+    sha1_of,
+    strip_markdown_headings,
+)
+from .indexer import build_query, search_index, update_index
+
+PROMPT_VERSION = "ainovel-v0.1"
+PLAN_LEVEL_CODES = {"rule.location_teleport", "rule.time_regression", "rule.foreshadow_overdue"}
+
+
+class ChapterRunner:
+    def __init__(
+        self,
+        store: ProjectStore,
+        router: RoleRouter,
+        journal: Optional[Journal] = None,
+        *,
+        policy_lock: Optional[ChapterPolicyLock] = None,
+        settings: Optional[Dict[str, Any]] = None,
+        style_profile: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.store = store
+        self.router = router
+        self.journal = journal or Journal(store)
+        self.settings = settings or store.settings()
+        self.style_profile = style_profile if style_profile is not None else (store.style_profile() or {})
+        self.policy_lock = policy_lock or router.policy_lock
+        if getattr(self.policy_lock, "_persist", None) is None:
+            self.policy_lock.set_persist(self._persist_policy_local)
+
+    def _persist_policy_local(self, chapter: int, role: str) -> None:
+        state = self.store.chapter_state(chapter)
+        state["policy_local"] = True
+        state["policy_local_reason"] = {"role": role, "at": now_iso()}
+        self.store.save_chapter_state(chapter, state)
+
+    def _save_state(self, chapter: int, state: Dict[str, Any]) -> None:
+        """保存断点；保留由 policy lock 异步写入的「本章已切本地」标记。"""
+        fresh = self.store.chapter_state(chapter)
+        if fresh.get("policy_local"):
+            state["policy_local"] = True
+        if fresh.get("policy_local_reason"):
+            state["policy_local_reason"] = fresh["policy_local_reason"]
+        self.store.save_chapter_state(chapter, state)
+
+    # ------------------------------------------------------------------ 公共入口
+    def run(
+        self,
+        chapter: int,
+        *,
+        resume: bool = True,
+        stop_after: Optional[str] = None,
+        guidance: str = "",
+    ) -> ChapterResult:
+        started = time.monotonic()
+        store = self.store
+        store.ensure_layout()
+        plan_row = store.chapter_plan(chapter)
+        prev_plan = store.chapter_plans().get(chapter - 1)
+        word_target = int(plan_row.get("word_target") or self.settings.get("word_target") or 1500)
+        max_rounds = int(self.settings.get("max_revision_rounds") or 2)
+
+        state = store.chapter_state(chapter) if resume else {"chapter": chapter, "steps": {}, "status": "pending"}
+        state["chapter"] = chapter
+        if not resume:
+            state.update({"steps": {}, "status": "pending", "policy_local": False})
+        if state.get("policy_local"):
+            self.policy_lock.lock(chapter, "writer")
+        self._save_state(chapter, state)
+
+        if state.get("status") == "committed" and resume and os.path.exists(store.paths.final_md(chapter)):
+            return self._result(chapter, state, started, duplicate=True, committed=True,
+                                message="本章已提交，跳过")
+
+        calls_before = len(self.router.calls)
+        degraded: List[str] = []
+
+        # 1) context
+        pack, ctx_hash = self._ensure_context(chapter, plan_row, guidance, word_target)
+        self._mark(state, "context", ctx_hash)
+        self._save_state(chapter, state)
+        if stop_after == "context":
+            return self._result(chapter, state, started, calls_before=calls_before, degraded=degraded)
+
+        # 2) plan
+        plan_obj, plan_hash = self._ensure_plan(chapter, plan_row, pack, ctx_hash, degraded)
+        self._mark(state, "plan", plan_hash, artifact=store.paths.plan_json(chapter))
+        state["status"] = "planned"
+        self._save_state(chapter, state)
+        if stop_after == "plan":
+            return self._result(chapter, state, started, calls_before=calls_before, degraded=degraded)
+
+        # 3) draft
+        text, draft_hash = self._ensure_draft(chapter, plan_obj, pack, plan_hash, word_target, guidance, degraded)
+        self._mark(state, "draft", draft_hash, artifact=store.paths.draft_md(chapter))
+        state["status"] = "drafted"
+        self._save_state(chapter, state)
+        if stop_after == "draft":
+            return self._result(chapter, state, started, calls_before=calls_before, words=count_cjk_words(text),
+                                degraded=degraded)
+
+        # 4) rule_check + audit
+        report = self._ensure_audit(chapter, text, plan_row, prev_plan, draft_hash, degraded)
+        self._mark(state, "audit", draft_hash, artifact=store.paths.audit_json(chapter))
+        state["status"] = "audited"
+        self._save_state(chapter, state)
+        if stop_after == "audit":
+            return self._result(chapter, state, started, calls_before=calls_before, words=count_cjk_words(text),
+                                issues=len(report.issues), degraded=degraded)
+
+        # 5) revise（只改问题段落）
+        text, report, revisions = self._revise(chapter, text, report, plan_row, prev_plan, word_target,
+                                               max_rounds, degraded)
+        draft_hash = sha1_of(text)
+        self._mark(state, "revise", draft_hash, rounds=revisions)
+        self._mark(state, "audit", draft_hash, artifact=store.paths.audit_json(chapter))
+        self._save_state(chapter, state)
+        if stop_after == "revise":
+            return self._result(chapter, state, started, calls_before=calls_before, words=count_cjk_words(text),
+                                issues=len(report.issues), revisions=revisions, degraded=degraded)
+
+        # 6) commit
+        remaining = [i for i in report.blocking_issues if self._should_gate(i)]
+        if remaining:
+            state["status"] = "needs_review"
+            self._save_state(chapter, state)
+            return self._result(
+                chapter, state, started, calls_before=calls_before, words=count_cjk_words(text),
+                issues=len(report.issues), revisions=revisions, degraded=degraded,
+                message=f"修订 {revisions} 轮后仍有 {len(remaining)} 条可定位问题，已暂停等待人工确认",
+            )
+
+        result = self._commit(chapter, text, report, plan_row, draft_hash, state, started, calls_before,
+                              revisions, degraded)
+        return result
+
+    # ------------------------------------------------------------------ 步骤
+    def _ensure_context(self, chapter: int, plan_row: Dict[str, Any], guidance: str,
+                        word_target: int) -> Tuple[ContextPack, str]:
+        budget = Budget.from_settings(self.settings)
+        projection = bible.project_state(self.store.root, max(0, chapter - 1))
+        retrieval = search_index(self.store, build_query(plan_row, projection), chapter=chapter)
+        pack = build_context(
+            self.store,
+            chapter,
+            budget=budget,
+            plan=plan_row,
+            guidance=guidance,
+            word_target=word_target,
+            retrieval=retrieval,
+        )
+        ctx_hash = sha1_of(pack.fingerprint(), guidance, word_target, PROMPT_VERSION)
+        manifest = pack.manifest()
+        manifest["hash"] = ctx_hash
+        manifest["guidance"] = guidance
+        atomic_write_json(self.store.paths.p("drafts", f"{chapter:04d}.context.json"), manifest)
+        return pack, ctx_hash
+
+    def _ensure_plan(self, chapter: int, plan_row: Dict[str, Any], pack: ContextPack, ctx_hash: str,
+                     degraded: List[str]) -> Tuple[Dict[str, Any], str]:
+        path = self.store.paths.plan_json(chapter)
+        plan_hash = sha1_of(ctx_hash, self._binding_signature("writer"), PROMPT_VERSION, "plan")
+        state = self.store.chapter_state(chapter)
+        step = (state.get("steps") or {}).get("plan") or {}
+        if step.get("hash") == plan_hash and os.path.exists(path):
+            data = read_json(path, {}) or {}
+            if data.get("beats"):
+                return data, plan_hash
+
+        style_text = self._style_brief()
+        user = templates.plan_prompt(chapter, plan_row, style_text)
+        meta = {"chapter": chapter, "plan": plan_row, "chapter_plan": plan_row,
+                "characters": self._cast_for_meta(chapter),
+                "location": plan_row.get("location"),
+                "word_target": plan_row.get("word_target")}
+        plan_obj: Optional[Dict[str, Any]] = None
+        try:
+            response = self._call("writer", "plan", templates.SYSTEM_WRITER, user, chapter=chapter,
+                                  expect_json=True, meta=meta)
+            plan_obj = first_json_object(response.text)
+            if not plan_obj or not isinstance(plan_obj.get("beats"), list):
+                raise InvalidJSONError("plan 输出缺少 beats", provider=response.provider, model=response.model)
+        except PolicyBlockedError:
+            raise
+        except LLMError as error:
+            degraded.append(f"plan_llm_failed:{error.kind}")
+
+        if plan_obj is None:
+            plan_obj = self._fallback_plan(plan_row)
+            plan_obj["source"] = "fallback"
+            degraded.append("plan_fallback：使用章表生成节拍（未调用模型）")
+        else:
+            plan_obj["source"] = "llm"
+        plan_obj["chapter"] = chapter
+        atomic_write_json(path, plan_obj)
+        return plan_obj, plan_hash
+
+    def _ensure_draft(self, chapter: int, plan_obj: Dict[str, Any], pack: ContextPack, plan_hash: str,
+                      word_target: int, guidance: str, degraded: List[str]) -> Tuple[str, str]:
+        path = self.store.paths.draft_md(chapter)
+        draft_hash = sha1_of(plan_hash, self._binding_signature("writer"), word_target, guidance, PROMPT_VERSION)
+        state = self.store.chapter_state(chapter)
+        step = (state.get("steps") or {}).get("draft") or {}
+        if step.get("hash") == draft_hash and os.path.exists(path):
+            text = read_text(path).strip()
+            if text:
+                return text, draft_hash
+
+        beats = plan_obj.get("beats") or []
+        beat_block = "【本章节拍】\n" + "\n".join(
+            f"{idx}. " + ("；".join(str(beat.get(k)) for k in ("goal", "action", "turn") if beat.get(k))
+                          if isinstance(beat, dict) else str(beat))
+            for idx, beat in enumerate(beats, 1)
+        )
+        context_text = pack.render() + "\n\n" + beat_block
+        user = templates.draft_prompt(context_text, chapter, word_target)
+        meta = {
+            "chapter": chapter,
+            "plan": plan_obj,
+            "chapter_plan": plan_obj,
+            "characters": self._cast_for_meta(chapter),
+            "location": self.store.chapter_plan(chapter).get("location"),
+            "word_target": word_target,
+            "banned_words": self.style_profile.get("banned_words") or [],
+        }
+        response = self._call("writer", "draft", templates.SYSTEM_WRITER, user, chapter=chapter, meta=meta)
+        text = strip_markdown_headings(response.text).strip()
+        if len(text) < 120:
+            raise LLMError("草稿过短，疑似被截断", kind="empty", provider=response.provider,
+                           model=response.model)
+        words = count_cjk_words(text)
+        if words < word_target * 0.5:
+            degraded.append(f"draft_short：{words} 字 < 目标 {word_target} 的 50%")
+        atomic_write_text(path, text + "\n")
+        return text, draft_hash
+
+    def _ensure_audit(self, chapter: int, text: str, plan_row: Dict[str, Any],
+                      prev_plan: Optional[Dict[str, Any]], draft_hash: str,
+                      degraded: List[str]) -> AuditReport:
+        state = self.store.chapter_state(chapter)
+        step = (state.get("steps") or {}).get("audit") or {}
+        path = self.store.paths.audit_json(chapter)
+        if step.get("hash") == draft_hash and os.path.exists(path):
+            saved = read_json(path, {}) or {}
+            return self._report_from_dict(chapter, saved)
+
+        report = self._detect(chapter, text, plan_row, prev_plan, degraded, with_llm=True)
+        atomic_write_json(path, report.to_dict())
+        return report
+
+    def _detect(self, chapter: int, text: str, plan_row: Dict[str, Any],
+                prev_plan: Optional[Dict[str, Any]], degraded: List[str],
+                *, with_llm: bool) -> AuditReport:
+        projection = bible.project_state(self.store.root, max(0, chapter - 1))
+        issues: List[Issue] = []
+        issues.extend(
+            rule_checks.check_rules(text=text, chapter=chapter, plan=plan_row,
+                                    projection=projection, prev_plan=prev_plan)
+        )
+        issues.extend(style_checks.check_style(text, self.style_profile))
+
+        for code in ("rule.location_teleport", "rule.time_regression", "rule.foreshadow_overdue"):
+            if any(issue.code == code for issue in issues):
+                degraded.append(f"plan_level_issue:{code}")
+
+        if with_llm:
+            facts = "\n".join(
+                f"- {issue.code}: {issue.message}" for issue in issues
+            ) or "（规则层未发现问题）"
+            issues.extend(self._llm_audit(chapter, text, facts, degraded, role="reviewer", task="audit"))
+            issues.extend(self._llm_audit(chapter, text, facts, degraded, role="style_detector",
+                                          task="style_detect"))
+
+        report = AuditReport(chapter=chapter, issues=issues, checked_at=now_iso(), degraded=list(degraded))
+        return report
+
+    def _llm_audit(self, chapter: int, text: str, facts: str, degraded: List[str],
+                   *, role: str, task: str) -> List[Issue]:
+        if role == "reviewer":
+            user = templates.audit_prompt(chapter, text, facts)
+            system = templates.SYSTEM_REVIEWER
+        else:
+            user = templates.style_prompt(chapter, text, self._style_brief())
+            system = templates.SYSTEM_REVIEWER
+        try:
+            response = self._call(role, task, system, user, chapter=chapter, expect_json=True,
+                                  meta={"chapter": chapter, "issues": []})
+        except PolicyBlockedError:
+            raise
+        except LLMError as error:
+            degraded.append(f"{task}_degraded:{error.kind}")
+            return []
+        data = first_json_object(response.text)
+        if not data or not isinstance(data.get("issues"), list):
+            degraded.append(f"{task}_invalid_json")
+            return []
+        paragraph_count = len(style_checks.split_paragraphs(text))
+        issues: List[Issue] = []
+        for raw in data["issues"][:20]:
+            if not isinstance(raw, dict):
+                continue
+            paragraph = raw.get("paragraph")
+            if isinstance(paragraph, str) and paragraph.isdigit():
+                paragraph = int(paragraph)
+            if not isinstance(paragraph, int) or paragraph < 0 or paragraph >= paragraph_count:
+                paragraph = None
+            severity = str(raw.get("severity") or "major").lower()
+            if severity not in ("blocker", "major", "minor"):
+                severity = "major"
+            issues.append(
+                Issue(
+                    code=f"{role}.{raw.get('type') or 'issue'}",
+                    kind="reviewer",
+                    severity=severity,
+                    message=str(raw.get("message") or raw.get("type") or "审校问题"),
+                    paragraph=paragraph,
+                    span=None,
+                    evidence=str(raw.get("evidence") or "")[:160],
+                    suggestion=str(raw.get("suggestion") or ""),
+                    source=role,
+                    chapter=chapter,
+                )
+            )
+        return issues
+
+    def _revise(self, chapter: int, text: str, report: AuditReport, plan_row: Dict[str, Any],
+                prev_plan: Optional[Dict[str, Any]], word_target: int, max_rounds: int,
+                degraded: List[str]) -> Tuple[str, AuditReport, int]:
+        state = self.store.chapter_state(chapter)
+        step = (state.get("steps") or {}).get("revise") or {}
+        audit_path = self.store.paths.audit_json(chapter)
+        if step.get("hash") == sha1_of(text) and os.path.exists(audit_path):
+            saved = read_json(audit_path, {}) or {}
+            if saved:
+                return text, self._report_from_dict(chapter, saved), int(step.get("rounds") or 0)
+
+        rounds = 0
+        while rounds < max_rounds:
+            targets = [i for i in report.blocking_issues if i.paragraph is not None and self._should_gate(i)]
+            if not targets:
+                break
+            blocks = revision_blocks(text, targets)
+            if not blocks:
+                break
+            user = templates.revise_prompt(chapter, blocks, issues_for_revision(targets), self._style_brief())
+            meta = {
+                "chapter": chapter,
+                "paragraphs": blocks,
+                "banned_words": self.style_profile.get("banned_words") or [],
+                "issues": issues_for_revision(targets),
+                "word_target": word_target,
+            }
+            try:
+                response = self._call("writer", "revise", templates.SYSTEM_WRITER, user, chapter=chapter,
+                                      expect_json=True, meta=meta)
+            except PolicyBlockedError:
+                raise
+            except LLMError as error:
+                degraded.append(f"revise_failed:{error.kind}")
+                break
+            data = first_json_object(response.text)
+            if not data or not isinstance(data.get("paragraphs"), list):
+                degraded.append("revise_invalid_json")
+                break
+            new_text, replaced = apply_revisions(text, data["paragraphs"])
+            if replaced == 0:
+                degraded.append("revise_no_change")
+                break
+            text = new_text
+            rounds += 1
+            atomic_write_text(self.store.paths.draft_md(chapter), text + "\n")
+            report = self._detect(chapter, text, plan_row, prev_plan, degraded,
+                                  with_llm=self._has_reviewer_blockers(report))
+            atomic_write_json(self.store.paths.audit_json(chapter), report.to_dict())
+        return text, report, rounds
+
+    @staticmethod
+    def _has_reviewer_blockers(report: AuditReport) -> bool:
+        return any(i.kind == "reviewer" and i.blocking and i.paragraph is not None for i in report.issues)
+
+    def _commit(self, chapter: int, text: str, report: AuditReport, plan_row: Dict[str, Any],
+                draft_hash: str, state: Dict[str, Any], started: float, calls_before: int,
+                revisions: int, degraded: List[str]) -> ChapterResult:
+        store = self.store
+        final_path = store.paths.final_md(chapter)
+        if os.path.exists(final_path) and read_text(final_path).strip():
+            state["status"] = "committed"
+            state["steps"]["commit"] = {"hash": draft_hash, "at": now_iso(), "duplicate": True}
+            self._save_state(chapter, state)
+            return self._result(chapter, state, started, calls_before=calls_before,
+                                words=count_cjk_words(text), issues=len(report.issues),
+                                revisions=revisions, degraded=degraded, duplicate=True, committed=True,
+                                message="终稿已存在，本次提交按重复处理：不覆盖正文与账本")
+
+        atomic_write_text(final_path, text.strip() + "\n")
+
+        delta, l0, patch_incomplete = self._extract(chapter, text, plan_row, degraded)
+        duplicate_delta = False
+        if delta is not None:
+            delta_path = bible.delta_path(store.root, chapter)
+            payload = {k: v for k, v in delta.items() if k != "l0"}
+            try:
+                bible.append_delta(store.root, payload)
+            except FileExistsError:
+                existing = read_json(delta_path, {}) or {}
+                if bible.canonical_delta(existing) == bible.canonical_delta(payload):
+                    duplicate_delta = True
+                else:
+                    conflict = {
+                        "chapter": chapter,
+                        "detected_at": now_iso(),
+                        "reason": "delta 已存在且内容不同，保留旧账本，人工确认",
+                        "existing": existing,
+                        "incoming": payload,
+                    }
+                    atomic_write_json(store.paths.conflict_json(chapter), conflict)
+                    degraded.append(f"ledger_conflict：conflicts/chapter_{chapter:03d}.json")
+        if l0:
+            summaries.write_l0(store, chapter, l0)
+        summaries.write_l1_if_needed(store, chapter)
+        index_info = update_index(store, chapter, text)
+
+        state["status"] = "committed"
+        state["steps"]["commit"] = {
+            "hash": draft_hash,
+            "at": now_iso(),
+            "delta": bible.delta_path(store.root, chapter) if delta is not None else None,
+            "patch_incomplete": patch_incomplete,
+            "duplicate_delta": duplicate_delta,
+            "index": index_info,
+        }
+        self._save_state(chapter, state)
+        store.update_progress(chapter, "committed", words=count_cjk_words(text),
+                              issues=len(report.issues), revisions=revisions)
+        cost, tokens = self._consume_calls(calls_before)
+        elapsed = int((time.monotonic() - started) * 1000)
+        store.add_stats(chapter, cost_usd=cost, tokens=tokens, elapsed_ms=elapsed)
+        if self.journal:
+            self.journal.append("chapter_committed", chapter=chapter, words=count_cjk_words(text),
+                                cost_usd=round(cost, 8), tokens=tokens,
+                                duplicate_delta=duplicate_delta, patch_incomplete=patch_incomplete)
+        message = "账本已有同章增量，按幂等处理，未覆盖" if duplicate_delta else ""
+        return self._result(chapter, state, started, calls_before=calls_before, words=count_cjk_words(text),
+                            issues=len(report.issues), revisions=revisions, degraded=degraded,
+                            committed=True, message=message)
+
+    # ------------------------------------------------------------------ 抽取与写回
+    def _extract(self, chapter: int, text: str, plan_row: Dict[str, Any],
+                 degraded: List[str]) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], bool]:
+        projection = bible.project_state(self.store.root, max(0, chapter - 1))
+        characters = list((projection.get("characters") or {}).values())
+        threads = [t for t in (projection.get("threads") or {}).values() if t.get("status") in ("open", "advanced")]
+        user = templates.extract_prompt(chapter, text, characters, threads)
+        meta = {
+            "chapter": chapter,
+            "chapter_plan": plan_row,
+            "characters": characters,
+            "threads": threads,
+            "word_target": plan_row.get("word_target"),
+        }
+        data: Optional[Dict[str, Any]] = None
+        try:
+            response = self._call("extractor", "extract", templates.SYSTEM_EXTRACTOR, user, chapter=chapter,
+                                  expect_json=True, meta=meta)
+            data = first_json_object(response.text)
+            if data is None:
+                raise InvalidJSONError("抽取结果不是 JSON")
+        except PolicyBlockedError:
+            raise
+        except LLMError as error:
+            degraded.append(f"extract_failed:{error.kind}")
+
+        if data is None:
+            degraded.append("patch_incomplete：本章状态未写回，账本保持原样")
+            return None, self._fallback_l0(chapter, plan_row), True
+
+        data["chapter"] = chapter
+        l0 = data.get("l0") if isinstance(data.get("l0"), dict) else self._fallback_l0(chapter, plan_row)
+        errors = [i for i in bible.validate_delta({k: v for k, v in data.items() if k != "l0"})
+                  if i.get("level") == "ERROR"]
+        if errors:
+            degraded.append("patch_incomplete：delta 校验失败，已丢弃")
+            return None, l0, True
+        return data, l0, False
+
+    @staticmethod
+    def _fallback_l0(chapter: int, plan_row: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "summary": f"{plan_row.get('goal') or plan_row.get('title') or ''}".strip() or f"第{chapter}章",
+            "events": [{"summary": plan_row.get("goal") or "", "chapter": chapter}],
+            "open_threads": [],
+            "style_notes": "抽取失败，摘要由章表回填",
+        }
+
+    # ------------------------------------------------------------------ 工具
+    def _call(self, role: str, task: str, system: str, user: str, *, chapter: int,
+              expect_json: bool = False, meta: Optional[Dict[str, Any]] = None):
+        request = LLMRequest(
+            role=role,
+            task=task,
+            system=system,
+            user=user,
+            chapter=chapter,
+            expect_json=expect_json,
+            meta=meta or {},
+        )
+        self._save_artifact(chapter, task, user)
+        response = self.router.call(request)
+        self._save_artifact(chapter, task, response.text, response=True)
+        return response
+
+    def _save_artifact(self, chapter: int, task: str, content: str, *, response: bool = False) -> None:
+        directory = ensure_dir(os.path.join(self.store.paths.runs_dir, "artifacts", f"chapter_{chapter:04d}"))
+        name = f"{task}.{'response' if response else 'prompt'}.txt"
+        atomic_write_text(os.path.join(directory, name), content)
+
+    def _binding_signature(self, role: str) -> str:
+        try:
+            return "|".join(f"{b.name}:{b.model}:{b.temperature}" for b in self.router.bindings_for(role))
+        except Exception:  # pragma: no cover - 配置异常时不影响主流程
+            return ""
+
+    def _style_brief(self) -> str:
+        profile = self.style_profile
+        banned = "、".join(profile.get("banned_words") or [])
+        return (
+            f"{profile.get('register') or ''}；视角：{profile.get('pov') or '第三人称限知'}；"
+            f"禁用词：{banned}；章末停在具体动作或台词上。"
+        )
+
+    def _cast_for_meta(self, chapter: int) -> List[Dict[str, Any]]:
+        plan_row = self.store.chapter_plan(chapter)
+        projection = bible.project_state(self.store.root, max(0, chapter - 1))
+        from ..context.assembler import resolve_cast
+
+        return resolve_cast(plan_row, projection)
+
+    def _fallback_plan(self, plan_row: Dict[str, Any]) -> Dict[str, Any]:
+        goal = plan_row.get("goal") or "推进本章主线"
+        conflict = plan_row.get("conflict") or "与对手的试探"
+        turn = plan_row.get("turn") or "试探被识破"
+        lead = (plan_row.get("characters_involved") or ["主角"])[0]
+        return {
+            "beats": [
+                {"goal": goal, "action": f"{lead}核对本章的关键线索", "turn": "发现细节不对"},
+                {"goal": conflict, "action": f"{lead}与对方周旋", "turn": turn},
+                {"goal": "收束本章", "action": f"{lead}把线索收好", "turn": plan_row.get("hook") or "留下新的疑点"},
+            ],
+            "emotion_curve": ["压抑", "紧绷", "决断"],
+            "hook": plan_row.get("hook") or "",
+        }
+
+    def _mark(self, state: Dict[str, Any], name: str, hash_value: str, **extra: Any) -> None:
+        state.setdefault("steps", {})[name] = {"hash": hash_value, "at": now_iso(), **extra}
+
+    @staticmethod
+    def _should_gate(issue: Issue) -> bool:
+        """计划层面的问题（地点/时间/伏笔）无法靠改段落修复，只提示不阻断提交。"""
+        return issue.code not in PLAN_LEVEL_CODES
+
+    def _report_from_dict(self, chapter: int, data: Dict[str, Any]) -> AuditReport:
+        issues: List[Issue] = []
+        for raw in data.get("issues") or []:
+            if not isinstance(raw, dict):
+                continue
+            fields = {k: raw.get(k) for k in (
+                "code", "kind", "severity", "message", "paragraph", "span", "evidence",
+                "suggestion", "source", "chapter",
+            )}
+            fields["code"] = fields.get("code") or "issue"
+            fields["kind"] = fields.get("kind") or "reviewer"
+            fields["severity"] = fields.get("severity") or "major"
+            fields["message"] = fields.get("message") or ""
+            fields["chapter"] = chapter
+            issues.append(Issue(**fields))
+        return AuditReport(chapter=chapter, issues=issues, checked_at=data.get("checked_at") or "",
+                           degraded=list(data.get("degraded") or []))
+
+    def _consume_calls(self, calls_before: int) -> Tuple[float, int]:
+        rows = self.router.calls[calls_before:]
+        cost = sum(float(row.get("cost_usd") or 0) for row in rows)
+        tokens = sum(int(row.get("prompt_tokens") or 0) + int(row.get("completion_tokens") or 0)
+                     for row in rows)
+        return cost, tokens
+
+    def _result(self, chapter: int, state: Dict[str, Any], started: float, *,
+                calls_before: Optional[int] = None, words: int = 0, issues: int = 0,
+                revisions: int = 0, committed: bool = False, duplicate: bool = False,
+                degraded: Optional[List[str]] = None, message: str = "") -> ChapterResult:
+        cost, tokens = self._consume_calls(calls_before or 0)
+        fresh = self.store.chapter_state(chapter)
+        return ChapterResult(
+            chapter=chapter,
+            status=str(state.get("status") or "pending"),
+            draft_path=self.store.paths.draft_md(chapter) if os.path.exists(self.store.paths.draft_md(chapter)) else "",
+            final_path=self.store.paths.final_md(chapter) if os.path.exists(self.store.paths.final_md(chapter)) else "",
+            audit_path=self.store.paths.audit_json(chapter) if os.path.exists(self.store.paths.audit_json(chapter)) else "",
+            plan_path=self.store.paths.plan_json(chapter) if os.path.exists(self.store.paths.plan_json(chapter)) else "",
+            issues=issues,
+            revisions=revisions,
+            committed=committed,
+            duplicate_commit=duplicate,
+            policy_local=bool(fresh.get("policy_local") or state.get("policy_local")),
+            words=words,
+            cost_usd=round(cost, 8),
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+            degraded=list(degraded or []),
+            message=message,
+        )
+
+
+def resume_policy_lock(store: ProjectStore, chapter: int, lock: ChapterPolicyLock) -> None:
+    """断点续跑时恢复「本章已切本地」的锁定状态。"""
+    state = store.chapter_state(chapter)
+    if state.get("policy_local"):
+        lock.lock(chapter, "writer")
