@@ -1,6 +1,74 @@
-# ainovel v0.2 —— 离线可跑的长篇生成核心闭环（检索 / 分层摘要 / 去 AI 味）
+# ainovel v0.3 —— 离线核心闭环 + PySide6 桌面端第一批切片
 
-v0.2 在 v0.1 的「总体架构 → 章节目录 → 章节草稿 → 定稿与状态写回」之上，补齐了五件事：
+v0.3 在 v0.2 的引擎之上，交付桌面端的第一批可用界面（PySide6）：
+
+- 左侧导航 9 项：首页、向导、设定库、章表、写作台、前情回顾、体检中心、版本历史、设置；
+- **本轮真正可用**：首页（项目总览 / 快捷入口）、章表（100+ 章表格 / 单章重跑 / 批量上限 3 章 / 失败重试）、
+  写作台（打开章节 / 正文展示 / 段落级问题标记 / mock 流式占位 / 停止保留）；
+- 其余 6 页为占位页，导航与接口已留；
+- 深浅色切换、⌘K / Ctrl+K 命令面板；
+- 界面进程内调用 `ainovel` 引擎，不复制任何生成、账本或检索逻辑；
+- 启动：`python -m desktop`；缺 PySide6 时输出安装提示并以退出码 2 退出。
+
+> v0.2 的引擎说明保留在下方（检索、分层摘要、抽取校验、去 AI 味、architect 扩写）。
+> 旧 CustomTkinter 界面、`config.json`、`app.log`、`vectorstore/` 与用户输出目录都没有改动。
+
+---
+
+## 0. 桌面端（v0.3）：macOS 安装与启动
+
+**Step 1：装引擎依赖（可跳过）**
+
+引擎核心只用标准库；只有真实检索/嵌入才需要 `requirements.txt`。
+
+**Step 2：装 PySide6**
+
+```bash
+python3 -m pip install PySide6
+```
+
+- 建议 Python 3.10–3.13；PySide6 6.6+ 即可；
+- 如果使用 venv：先 `source .venv/bin/activate` 再装；
+- 不要装 `PyQt5/PyQt6`，本项目的界面代码只针对 PySide6。
+
+**Step 3：启动**
+
+```bash
+cd AI_NovelGenerator
+python3 -m desktop
+```
+
+首次打开：点「打开项目」选择含 `project.json` 的目录，或点「新建 demo 项目」选一个父目录，
+会创建 `ainovel-demo/`（12 章 mock 项目，不联网、不花钱）。
+
+**深色 / 浅色**：左侧栏底部「切换深 / 浅色」；也可用环境变量 `AINOVEL_THEME=light python3 -m desktop` 指定启动主题。
+
+**⌘K 命令面板**：macOS 按 `⌘K`，其它平台按 `Ctrl+K`，可跳转页面、打开项目、新建 demo、继续下一章、切换主题。
+
+**无显示器环境（CI / 服务器冒烟）**
+
+```bash
+QT_QPA_PLATFORM=offscreen python3 -m desktop
+```
+
+进程会保持运行（说明窗口已成功创建）；用 `Ctrl+C` 结束。
+
+**Linux 额外系统库**（macOS 不需要）：若启动报 `libEGL.so.1` / `xcb` 缺失，
+安装 `libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1` 等。
+
+**桌面端三页怎么用**
+
+- **首页**：看项目路径、已提交章数、总字数、tokens、成本与最近章节；「继续下一章」自动挑第一个未提交章。
+- **章表**：一行一章，支持 120 章以上滚动；选中行后「重跑选中」最多 3 章，超过会直接拒绝并提示；
+  单章失败不影响同批其它章，「重试失败章」只重跑失败列表。
+- **写作台**：选章 →「打开章节」显示终稿（没有终稿则显示草稿 / 占位残留）；
+  右侧列出规则、文风与检测问题，点条目跳到对应段落；
+  「生成（mock 流式占位）」按节拍吐段落，「停止并保留」会把已写内容存到
+  `drafts/NNNN.partial.md`，不覆盖草稿与终稿。
+
+---
+
+## 0.1 v0.2 引擎要点（本版保留）
 
 1. **检索升级**：Chroma / 本地向量库 + 嵌入，三个集合（chapters / settings / knowledge），
    同章先删后插保证幂等；换嵌入模型用 `index/meta.json` 签名显式失效并重建；
@@ -13,7 +81,6 @@ v0.2 在 v0.1 的「总体架构 → 章节目录 → 章节草稿 → 定稿与
 5. **反向扩写接 architect**：种子 → 梗概 → 人物 → 世界观 → 分卷详纲 → 章表，
    产物 JSON 可手改，可单阶段 `--force` 重跑；mock 测试仍完全离线。
 
-> 旧 CustomTkinter 界面、`config.json`、`app.log`、`vectorstore/` 与用户输出目录都没有改动。
 > `ainovel/` 不 import `customtkinter`，也不 import `ui.*`（有测试守护）。
 
 ---
@@ -26,7 +93,7 @@ v0.2 在 v0.1 的「总体架构 → 章节目录 → 章节草稿 → 定稿与
 python3 -V     # 需要 3.10 及以上
 ```
 
-核心闭环只用标准库，**不装任何第三方包也能跑 mock demo**。
+核心闭环只用标准库，**不装任何第三方包也能跑 mock demo**；桌面端需要额外安装 PySide6（见 §0）。
 只有两种情况需要额外安装：
 
 - 想用真实向量库 Chroma：`pip3 install chromadb`（不装会自动用本地向量库）；
@@ -328,6 +395,7 @@ python3 -m ainovel.cli plan --project tmp/demo --stage world --force --offline
   drafts/0001.style.json      # 去 AI 味每轮指标（before/after）
   drafts/0001.context.json    # 上下文 manifest（分区/来源/检索/降级）
   drafts/0001.state.json      # 断点：每步输入哈希与产物
+  drafts/0001.partial.md      # 写作台「停止并保留」的流式占位残留（可删）
   chapters/0001.md            # 终稿（只有 commit 成功才出现）
   summaries/chapters/         # L0
   summaries/blocks5/          # L1
@@ -354,7 +422,7 @@ pip3 install pytest      # 只有跑测试才需要
 python3 -m pytest tests -q
 ```
 
-v0.2 共 **72 个用例**，全部离线（只用 mock，不调用任何付费 API）：
+v0.3 共 **84 个用例**，全部离线（只用 mock，不调用任何付费 API）：
 
 - 索引：同章重复写入幂等、内容变短旧块清理、章节过滤、settings/knowledge 召回、
   关键词降级；
@@ -365,28 +433,40 @@ v0.2 共 **72 个用例**，全部离线（只用 mock，不调用任何付费 A
 - 文风：两轮内收敛、只改问题段落、`style.json` 记录前后指标、禁用词被实际清掉；
 - 扩写：六阶段都经 architect（mock）落盘、单阶段 force 重跑不连带、非法 JSON 回退、
   `--offline` 确定性模板、章表 JSON 可手改；
+- 桌面端（`QT_QPA_PLATFORM=offscreen`）：9 项导航与页面栈启动、首页 / 章表 / 写作台渲染、
+  打开章节正文、问题段落标记、批量重跑上限 3（第 4 章被拒绝）、停止后保留
+  `drafts/NNNN.partial.md`、120 章表格、深浅色切换、命令面板过滤、缺 PySide6 安装提示、
+  `python -m desktop` 实际启动；
 - 原有：预算不裁 P0/P1、断点续跑、PolicyBlocked 切本地、重复 commit 不覆盖账本、
   五条一致性规则、成本可查、3 章端到端、`ainovel/` 无 GUI import、CLI smoke。
 
 ---
 
-## 12. 已知限制（v0.2）
+## 12. 已知限制（v0.3）
 
-1. **没有 GUI**：本版只交引擎与 CLI。
-2. **hash 嵌入不是语义模型**：默认 demo 用哈希嵌入保证离线与确定性；真实写作请把
+1. **桌面端只做了三页**：首页 / 章表 / 写作台可用；向导、设定库、前情回顾、体检中心、
+   版本历史、设置为占位页（接口与导航已留）。
+2. **写作台正文只读**：本轮不在界面里编辑或保存终稿，避免绕过引擎 commit 与账本校验；
+   编辑与差异视图留到 v0.4。
+3. **流式生成是 mock 占位**：按章表字段拼段落、按节拍吐出，不发真实模型请求；
+   停止只写 `drafts/NNNN.partial.md`。
+4. **批量重跑串行且上限 3 章**：这是界面侧的长任务保护；暂时没有暂停队列与并行。
+5. **PySide6 是额外依赖**：未安装时桌面端给出安装提示并退出（引擎与 CLI 不受影响）。
+6. **hash 嵌入不是语义模型**：默认 demo 用哈希嵌入保证离线与确定性；真实写作请把
    `embedding.provider` 改成 `repo`（需 `pip install -r requirements.txt`），
    或等后续接入本地 embedding 服务。
-3. **Chroma 只是可选后端**：已在本仓库测试环境用 `chromadb 1.5.9` 验证；
+7. **Chroma 只是可选后端**：已在本仓库测试环境用 `chromadb 1.5.9` 验证；
    未安装时自动用本地 JSONL 向量库，检索接口不变。
-4. **L2/L3 是确定性合并**：先把结构压缩做扎实，`summarizer` 的模型润色留到下一版。
-5. **重排只有 `hybrid`**：向量分 + 关键词重叠；`bge-reranker` / LLM 打分需按
+8. **L2/L3 是确定性合并**：先把结构压缩做扎实，`summarizer` 的模型润色留到下一版。
+9. **重排只有 `hybrid`**：向量分 + 关键词重叠；`bge-reranker` / LLM 打分需按
    `Reranker` 协议注册。
-6. **修订只做「按段替换」**：不会改情节走向；两轮后仍有 blocking 问题会停在
-   `needs_review` 等人工确认。
-7. **分段写作未实现**：`segment_mode` 仍只做检测与降级标记。
-8. **mock 正文是模板文本**：用于链路验收，不代表真实文风质量。
-9. **macOS 未实机验证**：核心只用标准库（`urllib`/`json`），Chroma 为跨平台包；
-   首次运行如提示缺少 Python，请确认 `python3 --version` ≥ 3.10。
+10. **修订只做「按段替换」**：不会改情节走向；两轮后仍有 blocking 问题会停在
+    `needs_review` 等人工确认。
+11. **分段写作未实现**：`segment_mode` 仍只做检测与降级标记。
+12. **mock 正文是模板文本**：用于链路验收，不代表真实文风质量。
+13. **macOS 桌面端未实机验证**：本仓库在 Linux + `offscreen` 下完成冒烟测试；
+    核心引擎只用标准库，PySide6 与 Chroma 均为跨平台包；若 macOS 启动报错，
+    请附 `python3 -c "import PySide6; print(PySide6.__version__)"` 与完整报错。
 
 ---
 
