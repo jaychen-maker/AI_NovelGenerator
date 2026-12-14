@@ -138,7 +138,11 @@ class NovelGeneratorGUI:
             self.topic_default = op.get("topic", "")
             self.genre_var = ctk.StringVar(value=op.get("genre", "玄幻"))
             self.num_chapters_var = ctk.StringVar(value=str(op.get("num_chapters", 10)))
-            self.word_number_var = ctk.StringVar(value=str(op.get("word_number", 3000)))
+            try:
+                word_number = int(op.get("word_number") or 0)
+            except (TypeError, ValueError):
+                word_number = 0
+            self.word_number_var = ctk.StringVar(value=str(word_number if word_number > 0 else 3000))
             self.filepath_var = ctk.StringVar(value=op.get("filepath", ""))
             self.chapter_num_var = ctk.StringVar(value=str(op.get("chapter_num", "1")))
             self.characters_involved_var = ctk.StringVar(value=op.get("characters_involved", ""))
