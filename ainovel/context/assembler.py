@@ -223,19 +223,28 @@ def _near_text(store: ProjectStore, chapter: int) -> str:
 
 
 def _mid_text(store: ProjectStore, chapter: int) -> str:
+    blocks: List[str] = []
+    l2 = summaries.read_l2(store, chapter - 1)
+    if l2:
+        lines = [f"【第{l2.get('range', ['', ''])[0]}–{l2.get('range', ['', ''])[1]}章块摘要（L2）】"]
+        if l2.get("summary"):
+            lines.append(str(l2["summary"]).strip())
+        if l2.get("open_threads"):
+            lines.append("未回收线索：" + "；".join(str(t) for t in l2["open_threads"][:8]))
+        blocks.append("\n".join(lines))
     l1 = summaries.read_l1(store, chapter - 1)
-    if not l1:
-        return ""
-    lines = [f"【第{l1.get('range', ['', ''])[0]}–{l1.get('range', ['', ''])[1]}章块摘要】"]
-    if l1.get("summary"):
-        lines.append(str(l1["summary"]).strip())
-    threads = l1.get("open_threads") or []
-    if threads:
-        lines.append("未回收线索：" + "；".join(str(t) for t in threads[:8]))
-    return "\n".join(lines)
+    if l1:
+        lines = [f"【第{l1.get('range', ['', ''])[0]}–{l1.get('range', ['', ''])[1]}章块摘要（L1）】"]
+        if l1.get("summary"):
+            lines.append(str(l1["summary"]).strip())
+        threads = l1.get("open_threads") or []
+        if threads:
+            lines.append("未回收线索：" + "；".join(str(t) for t in threads[:8]))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
-def _far_text(store: ProjectStore) -> str:
+def _far_text(store: ProjectStore, chapter: int) -> str:
     lines: List[str] = []
     premise = store.outline_premise()
     if premise:
@@ -250,19 +259,28 @@ def _far_text(store: ProjectStore) -> str:
     for volume in (volumes.get("volumes") or [])[:1]:
         if volume.get("goal"):
             lines.append(f"卷目标（{volume.get('title') or ''}）：{volume['goal']}")
+    l3 = summaries.read_l3(store, max(1, chapter - 1), volumes)
+    if l3:
+        lines.append(f"【卷摘要（L3·{l3.get('volume', {}).get('title') or ''}）】")
+        if l3.get("summary"):
+            lines.append(str(l3["summary"]).strip())
+        if l3.get("open_threads"):
+            lines.append("卷内未回收：" + "；".join(str(t) for t in l3["open_threads"][:8]))
     return "\n".join(lines)
 
 
 def _retrieved_text(retrieval: Optional[List[Dict[str, Any]]]) -> str:
     if not retrieval:
         return ""
-    lines = ["【检索召回片段】"]
+    lines = ["【检索召回片段（按相关度）】"]
     for item in retrieval:
         source = item.get("source") or item.get("chapter") or ""
+        kind = item.get("type") or "chapter"
         text = str(item.get("text") or "").strip()
         if not text:
             continue
-        lines.append(f"- ({source}) {text}")
+        suffix = f"·{kind}" if kind else ""
+        lines.append(f"- ({source}{suffix}) {text}")
     return "\n".join(lines) if len(lines) > 1 else ""
 
 
@@ -296,9 +314,9 @@ def build_context(
     degraded: List[str] = []
     if retrieval is None:
         retrieval = []
-        degraded.append("retrieval_unavailable：v0.1 使用关键词索引占位，本章不注入向量召回")
+        degraded.append("retrieval_unavailable：本章未进行检索，不注入召回片段")
     elif not retrieval:
-        degraded.append("retrieval_no_hits：关键词索引无命中（首章或相关度不足）")
+        degraded.append("retrieval_no_hits：检索无命中（首章或相关度不足）")
 
     sections = [
         ContextSection("style", "P0", _style_text(style_profile), pinned=True),
@@ -311,7 +329,7 @@ def build_context(
         ContextSection("hard_facts", "P1", _hard_facts_text(plan, projection, chapter), pinned=True),
         ContextSection("near", "P2", _near_text(store, chapter), pinned=False),
         ContextSection("mid", "P3", _mid_text(store, chapter), pinned=False),
-        ContextSection("far", "P3", _far_text(store), pinned=False),
+        ContextSection("far", "P3", _far_text(store, chapter), pinned=False),
         ContextSection("retrieved", "P4", _retrieved_text(retrieval), pinned=False),
     ]
     for section in sections:

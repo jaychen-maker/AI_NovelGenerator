@@ -30,7 +30,13 @@ from ..llm.router import ChapterPolicyLock, RoleRouter
 from ..prompts import templates
 from ..quality import rules as rule_checks
 from ..quality import style as style_checks
+from ..quality.detector import detection_issues
+from ..quality.loop import StyleLoop
 from ..quality.reviser import apply_revisions, issues_for_revision, revision_blocks
+from ..retrieval import ensure_index as ensure_retrieval_index
+from ..retrieval import index_chapter as index_chapter_vectors
+from ..retrieval import index_status as retrieval_index_status
+from ..retrieval import search as retrieval_search
 from ..store import bible, summaries
 from ..store.journal import Journal
 from ..store.project import ProjectStore
@@ -39,7 +45,6 @@ from ..util import (
     atomic_write_text,
     count_cjk_words,
     ensure_dir,
-    estimate_tokens,
     first_json_object,
     now_iso,
     read_json,
@@ -47,7 +52,8 @@ from ..util import (
     sha1_of,
     strip_markdown_headings,
 )
-from .indexer import build_query, search_index, update_index
+from .extract import DeltaExtractor
+from .indexer import build_query, update_index
 
 PROMPT_VERSION = "ainovel-v0.1"
 PLAN_LEVEL_CODES = {"rule.location_teleport", "rule.time_regression", "rule.foreshadow_overdue"}
@@ -72,6 +78,7 @@ class ChapterRunner:
         self.policy_lock = policy_lock or router.policy_lock
         if getattr(self.policy_lock, "_persist", None) is None:
             self.policy_lock.set_persist(self._persist_policy_local)
+        self._retrieval_ready: Optional[Dict[str, Any]] = None
 
     def _persist_policy_local(self, chapter: int, role: str) -> None:
         state = self.store.chapter_state(chapter)
@@ -184,7 +191,11 @@ class ChapterRunner:
                         word_target: int) -> Tuple[ContextPack, str]:
         budget = Budget.from_settings(self.settings)
         projection = bible.project_state(self.store.root, max(0, chapter - 1))
-        retrieval = search_index(self.store, build_query(plan_row, projection), chapter=chapter)
+
+        if self._retrieval_ready is None:
+            # 签名不一致会触发显式重建；失败只降级，不阻断写作
+            self._retrieval_ready = ensure_retrieval_index(self.store)
+        retrieved = retrieval_search(self.store, build_query(plan_row, projection), chapter=chapter)
         pack = build_context(
             self.store,
             chapter,
@@ -192,12 +203,24 @@ class ChapterRunner:
             plan=plan_row,
             guidance=guidance,
             word_target=word_target,
-            retrieval=retrieval,
+            retrieval=retrieved.hits,
         )
         ctx_hash = sha1_of(pack.fingerprint(), guidance, word_target, PROMPT_VERSION)
         manifest = pack.manifest()
         manifest["hash"] = ctx_hash
         manifest["guidance"] = guidance
+        manifest["retrieval"] = {
+            "backend": retrieved.backend,
+            "rerank": retrieved.rerank,
+            "hits": len(retrieved.hits),
+            "degraded": retrieved.degraded,
+            "index": {
+                "backend": (self._retrieval_ready or {}).get("backend"),
+                "signature": (self._retrieval_ready or {}).get("signature"),
+                "rebuilt": (self._retrieval_ready or {}).get("rebuilt"),
+                "collections": (retrieval_index_status(self.store) or {}).get("collections"),
+            },
+        }
         atomic_write_json(self.store.paths.p("drafts", f"{chapter:04d}.context.json"), manifest)
         return pack, ctx_hash
 
@@ -303,6 +326,7 @@ class ChapterRunner:
                                     projection=projection, prev_plan=prev_plan)
         )
         issues.extend(style_checks.check_style(text, self.style_profile))
+        issues.extend(detection_issues(text, self.style_profile))
 
         for code in ("rule.location_teleport", "rule.time_regression", "rule.foreshadow_overdue"):
             if any(issue.code == code for issue in issues):
@@ -374,20 +398,21 @@ class ChapterRunner:
         state = self.store.chapter_state(chapter)
         step = (state.get("steps") or {}).get("revise") or {}
         audit_path = self.store.paths.audit_json(chapter)
-        if step.get("hash") == sha1_of(text) and os.path.exists(audit_path):
+        style_path = self.store.paths.p("drafts", f"{chapter:04d}.style.json")
+        if (step.get("hash") == sha1_of(text) and os.path.exists(audit_path)
+                and os.path.exists(style_path)):
             saved = read_json(audit_path, {}) or {}
             if saved:
                 return text, self._report_from_dict(chapter, saved), int(step.get("rounds") or 0)
 
-        rounds = 0
-        while rounds < max_rounds:
-            targets = [i for i in report.blocking_issues if i.paragraph is not None and self._should_gate(i)]
-            if not targets:
-                break
-            blocks = revision_blocks(text, targets)
+        threshold = float(self.settings.get("style_max_ai_score") or 35)
+
+        def revise_once(current_text: str, targets: List[Issue]):
+            blocks = revision_blocks(current_text, targets)
             if not blocks:
-                break
-            user = templates.revise_prompt(chapter, blocks, issues_for_revision(targets), self._style_brief())
+                return None
+            user = templates.revise_prompt(chapter, blocks, issues_for_revision(targets),
+                                           self._style_brief())
             meta = {
                 "chapter": chapter,
                 "paragraphs": blocks,
@@ -396,28 +421,48 @@ class ChapterRunner:
                 "word_target": word_target,
             }
             try:
-                response = self._call("writer", "revise", templates.SYSTEM_WRITER, user, chapter=chapter,
-                                      expect_json=True, meta=meta)
+                response = self._call("writer", "revise", templates.SYSTEM_WRITER, user,
+                                      chapter=chapter, expect_json=True, meta=meta)
             except PolicyBlockedError:
                 raise
             except LLMError as error:
                 degraded.append(f"revise_failed:{error.kind}")
-                break
+                return None
             data = first_json_object(response.text)
             if not data or not isinstance(data.get("paragraphs"), list):
                 degraded.append("revise_invalid_json")
-                break
-            new_text, replaced = apply_revisions(text, data["paragraphs"])
+                return None
+            new_text, replaced = apply_revisions(current_text, data["paragraphs"])
             if replaced == 0:
                 degraded.append("revise_no_change")
-                break
-            text = new_text
-            rounds += 1
-            atomic_write_text(self.store.paths.draft_md(chapter), text + "\n")
-            report = self._detect(chapter, text, plan_row, prev_plan, degraded,
-                                  with_llm=self._has_reviewer_blockers(report))
-            atomic_write_json(self.store.paths.audit_json(chapter), report.to_dict())
-        return text, report, rounds
+            # 修完重跑规则 + 文风 + 检测；只有审校层还有 blocker 时才再调评审模型
+            with_llm = any(issue.kind == "reviewer" for issue in targets)
+            new_report = self._detect(chapter, new_text, plan_row, prev_plan, degraded,
+                                      with_llm=with_llm)
+            if replaced:
+                atomic_write_text(self.store.paths.draft_md(chapter), new_text + "\n")
+            atomic_write_json(audit_path, new_report.to_dict())
+            return new_text, replaced, new_report.issues
+
+        loop = StyleLoop(profile=self.style_profile, max_rounds=max_rounds, threshold=threshold,
+                         gate=self._should_gate)
+        result = loop.run(text, report.issues, revise_once)
+
+        final_report = AuditReport(chapter=chapter, issues=result.issues, checked_at=now_iso(),
+                                   degraded=list(degraded))
+        atomic_write_json(audit_path, final_report.to_dict())
+        atomic_write_json(style_path, {
+            "chapter": chapter,
+            "threshold": threshold,
+            "rounds": result.rounds,
+            "converged": result.converged,
+            "stopped_reason": result.stopped_reason,
+            "metrics_before": result.metrics_before,
+            "metrics_after": result.metrics_after,
+            "history": result.history,
+            "at": now_iso(),
+        })
+        return result.text, final_report, result.rounds
 
     @staticmethod
     def _has_reviewer_blockers(report: AuditReport) -> bool:
@@ -439,7 +484,7 @@ class ChapterRunner:
 
         atomic_write_text(final_path, text.strip() + "\n")
 
-        delta, l0, patch_incomplete = self._extract(chapter, text, plan_row, degraded)
+        delta, l0, patch_incomplete, extract_source = self._extract(chapter, text, plan_row, degraded)
         duplicate_delta = False
         if delta is not None:
             delta_path = bible.delta_path(store.root, chapter)
@@ -463,16 +508,37 @@ class ChapterRunner:
         if l0:
             summaries.write_l0(store, chapter, l0)
         summaries.write_l1_if_needed(store, chapter)
+        summaries.write_l2_if_needed(store, chapter)
+        summaries.write_l3_if_needed(store, chapter)
+        try:
+            hierarchy = summaries.refresh_hierarchy(store, chapter)
+        except Exception as error:  # 摘要刷新失败不阻断提交
+            hierarchy = {"error": f"{type(error).__name__}: {error}"}
+            degraded.append(f"summary_refresh_failed:{type(error).__name__}")
         index_info = update_index(store, chapter, text)
+        vector_info = index_chapter_vectors(store, chapter, text, {
+            "cast": plan_row.get("characters_involved") or [],
+            "scene": plan_row.get("location"),
+            "title": plan_row.get("title"),
+        })
+        if not vector_info.get("ok"):
+            degraded.append(f"vector_index_degraded：{str(vector_info.get('reason') or '')[:100]}")
 
         state["status"] = "committed"
         state["steps"]["commit"] = {
             "hash": draft_hash,
             "at": now_iso(),
             "delta": bible.delta_path(store.root, chapter) if delta is not None else None,
+            "extract_source": extract_source,
             "patch_incomplete": patch_incomplete,
             "duplicate_delta": duplicate_delta,
             "index": index_info,
+            "vector_index": vector_info,
+            "hierarchy": {
+                "stale_marked": len((hierarchy or {}).get("stale_marked") or []),
+                "recomputed": len((hierarchy or {}).get("recomputed") or []),
+                "error": (hierarchy or {}).get("error"),
+            },
         }
         self._save_state(chapter, state)
         store.update_progress(chapter, "committed", words=count_cjk_words(text),
@@ -491,42 +557,13 @@ class ChapterRunner:
 
     # ------------------------------------------------------------------ 抽取与写回
     def _extract(self, chapter: int, text: str, plan_row: Dict[str, Any],
-                 degraded: List[str]) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], bool]:
+                 degraded: List[str]) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], bool, str]:
+        """LLM 抽取 + schema 校验 + 重试；失败回退确定性抽取，绝不写坏账本。"""
         projection = bible.project_state(self.store.root, max(0, chapter - 1))
-        characters = list((projection.get("characters") or {}).values())
-        threads = [t for t in (projection.get("threads") or {}).values() if t.get("status") in ("open", "advanced")]
-        user = templates.extract_prompt(chapter, text, characters, threads)
-        meta = {
-            "chapter": chapter,
-            "chapter_plan": plan_row,
-            "characters": characters,
-            "threads": threads,
-            "word_target": plan_row.get("word_target"),
-        }
-        data: Optional[Dict[str, Any]] = None
-        try:
-            response = self._call("extractor", "extract", templates.SYSTEM_EXTRACTOR, user, chapter=chapter,
-                                  expect_json=True, meta=meta)
-            data = first_json_object(response.text)
-            if data is None:
-                raise InvalidJSONError("抽取结果不是 JSON")
-        except PolicyBlockedError:
-            raise
-        except LLMError as error:
-            degraded.append(f"extract_failed:{error.kind}")
-
-        if data is None:
-            degraded.append("patch_incomplete：本章状态未写回，账本保持原样")
-            return None, self._fallback_l0(chapter, plan_row), True
-
-        data["chapter"] = chapter
-        l0 = data.get("l0") if isinstance(data.get("l0"), dict) else self._fallback_l0(chapter, plan_row)
-        errors = [i for i in bible.validate_delta({k: v for k, v in data.items() if k != "l0"})
-                  if i.get("level") == "ERROR"]
-        if errors:
-            degraded.append("patch_incomplete：delta 校验失败，已丢弃")
-            return None, l0, True
-        return data, l0, False
+        extractor = DeltaExtractor(self._call, retries=1)
+        outcome = extractor.run(chapter, text, plan_row, projection)
+        degraded.extend(outcome.degraded)
+        return outcome.delta, outcome.l0, outcome.patch_incomplete, outcome.source
 
     @staticmethod
     def _fallback_l0(chapter: int, plan_row: Dict[str, Any]) -> Dict[str, Any]:

@@ -115,6 +115,15 @@ def extract_prompt(chapter: int, text: str, characters: List[Dict[str, Any]],
     ) % chapter
 
 
+def extract_retry_prompt(errors: str) -> str:
+    return (
+        "上一次输出未通过 schema 校验，原因：" + (errors or "格式不合规") + "\n"
+        "请严格按要求的字段与类型重新输出 JSON：不要改章节号，不要编造人物 id，"
+        "state_changes 的 field 只能用 status/location/body_state/psychology/description/"
+        "arc_stage/last_seen_chapter/role/aliases，每条都要有 evidence，l0.summary 不能为空。"
+    )
+
+
 def summary_prompt(start: int, end: int, l0_summaries: List[Dict[str, Any]]) -> str:
     return (
         f"把第 {start}–{end} 章的章摘要压缩成一条块摘要（400–600 字）。\n"
@@ -142,8 +151,30 @@ def architect_premise_prompt(seed_json: Dict[str, Any], genre: str) -> str:
     )
 
 
-def architect_volumes_prompt(seed_json: Dict[str, Any], premise: Dict[str, Any]) -> str:
+def architect_cast_prompt(seed_json: Dict[str, Any], premise: Dict[str, Any], chapters: int) -> str:
     return (
+        "按种子与梗概设计 3–6 个核心人物（雪花法第 3 层），要有欲望、缺陷与互相牵制的关系。\n"
+        f"种子：{json.dumps(seed_json, ensure_ascii=False)}\n"
+        f"梗概：{json.dumps(premise, ensure_ascii=False)}\n"
+        f"预计 {chapters} 章。\n"
+        "输出 JSON：{\"characters\":[{\"id\":\"C-001\",\"name\":\"\",\"aliases\":[],"
+        "\"role\":\"protagonist|rival|ally|mentor|father\",\"status\":\"alive|dead|missing\","
+        "\"location\":\"\",\"description\":\"\",\"body_state\":\"\",\"psychology\":\"\","
+        "\"inventory\":[{\"item\":\"\",\"state\":\"normal\",\"description\":\"\"}]}]}"
+    )
+
+
+def architect_world_prompt(seed_json: Dict[str, Any], premise: Dict[str, Any]) -> str:
+    return (
+        "设计世界观硬规则与主要地点（雪花法第 3 层）。规则必须可被正文违反与检查。\n"
+        f"种子：{json.dumps(seed_json, ensure_ascii=False)}\n"
+        f"梗概：{json.dumps(premise, ensure_ascii=False)}\n"
+        "输出 JSON：{\"rules\":[{\"id\":\"W-R001\",\"statement\":\"\",\"type\":\"法则|时间|设定\"}],"
+        "\"geography\":[{\"id\":\"W-G001\",\"name\":\"\",\"description\":\"\"}]}"
+    )
+
+
+def architect_volumes_prompt(seed_json: Dict[str, Any], premise: Dict[str, Any]) -> str:    return (
         "按梗概设计前两卷与首弧（雪花法第 3 层）。\n"
         f"种子：{json.dumps(seed_json, ensure_ascii=False)}\n"
         f"梗概：{json.dumps(premise, ensure_ascii=False)}\n"

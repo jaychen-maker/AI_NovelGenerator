@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 from typing import Any, Dict, List, Optional
 
@@ -22,6 +23,17 @@ from ..errors import ProjectError
 from ..util import atomic_write_json, read_json, read_text, ensure_dir, now_iso
 
 SCHEMA_VERSION = 1
+
+# 检索默认配置：auto 表示「有 chromadb 用 chroma，否则本地向量库」；
+# mock demo 会显式写成 local，避免测试依赖可选包。
+DEFAULT_RETRIEVAL: Dict[str, Any] = {
+    "backend": "auto",  # auto | chroma | local | keyword
+    "embedding": {"provider": "hash", "model": "ainovel-hash-384", "dim": 384, "normalize": True},
+    "chunking": {"size": 450, "overlap": 60},
+    "rerank": {"mode": "hybrid", "vector_weight": 0.75},
+    "query_k": 6,
+    "max_per_chapter": 2,
+}
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "language": "zh",
@@ -33,6 +45,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "max_revision_rounds": 2,
     "engine_mode": "v2",
     "segment_mode": False,
+    "retrieval": DEFAULT_RETRIEVAL,
+    "style_max_ai_score": 35,
 }
 
 
@@ -92,6 +106,18 @@ class ProjectPaths:
         return self.p("summaries", "blocks5")
 
     @property
+    def summary_l2_dir(self) -> str:
+        return self.p("summaries", "blocks10")
+
+    @property
+    def summary_l3_dir(self) -> str:
+        return self.p("summaries", "volumes")
+
+    @property
+    def knowledge_dir(self) -> str:
+        return self.p("knowledge")
+
+    @property
     def index_dir(self) -> str:
         return self.p("index")
 
@@ -124,6 +150,12 @@ class ProjectPaths:
     def l1_json(self, start: int, end: int) -> str:
         return self.p("summaries", "blocks5", f"{start:04d}-{end:04d}.json")
 
+    def l2_json(self, start: int, end: int) -> str:
+        return self.p("summaries", "blocks10", f"{start:04d}-{end:04d}.json")
+
+    def l3_json(self, volume_id: str) -> str:
+        return self.p("summaries", "volumes", f"{volume_id}.json")
+
     def conflict_json(self, chapter: int) -> str:
         return self.p("conflicts", f"chapter_{chapter:03d}.json")
 
@@ -153,6 +185,9 @@ class ProjectStore:
             self.paths.chapters_dir,
             self.paths.summary_l0_dir,
             self.paths.summary_l1_dir,
+            self.paths.summary_l2_dir,
+            self.paths.summary_l3_dir,
+            self.paths.knowledge_dir,
             self.paths.index_dir,
             self.paths.runs_dir,
             self.paths.conflicts_dir,
@@ -178,8 +213,14 @@ class ProjectStore:
         atomic_write_json(self.paths.project_json, self._project)
 
     def settings(self) -> Dict[str, Any]:
-        data = dict(DEFAULT_SETTINGS)
-        data.update((self.load().get("settings") or {}))
+        data = copy.deepcopy(DEFAULT_SETTINGS)
+        for key, value in (self.load().get("settings") or {}).items():
+            if isinstance(value, dict) and isinstance(data.get(key), dict):
+                merged = copy.deepcopy(data[key])
+                merged.update(value)
+                data[key] = merged
+            else:
+                data[key] = value
         return data
 
     def seed_text(self) -> str:

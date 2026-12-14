@@ -1,24 +1,28 @@
 # ainovel/engine/stages.py
 # -*- coding: utf-8 -*-
-"""反向扩写六阶段（v0.1 最小实现）与项目初始化。
+"""反向扩写六阶段（v0.2）：S1 种子 → S2 梗概 → S3 人物 → S4 世界观 →
+S5 分卷详纲 → S6 章表，全部接 architect 角色链。
 
-S0 输入 seed.md → S1 种子 → S2 梗概 → S3 人物 → S4 世界观 →
-S5 分卷详纲 → S6 章表。
-
-v0.1 的各阶段默认走确定性模板（离线、可复现），并保留 `router` 参数：
-接上 architect 角色后即可改为模型生成（接口已就位）。
+- 每个阶段先尝试 architect 模型（严格 JSON + 字段校验），失败或未配置时
+  回退到确定性模板，保证离线可跑；
+- 产物都是独立 JSON（outline/*.json、story_bible/*.json），可直接手改；
+- 单阶段可 `force` 重跑，互不连带；每次运行的来源与降级原因写进
+  outline/stage_state.json。
 """
 
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from ..errors import ProjectError
+from ..domain import LLMRequest
+from ..errors import LLMError, PolicyBlockedError, ProjectError
 from ..llm.roles import default_roles, default_style_profile, mock_roles
+from ..prompts import templates
+from ..quality import rules as rule_checks
 from ..store import bible
 from ..store.project import DEFAULT_SETTINGS, ProjectStore, SCHEMA_VERSION
-from ..util import atomic_write_json, ensure_dir, now_iso, read_text
+from ..util import atomic_write_json, first_json_object, now_iso, read_json
 from .indexer import index_meta
 
 STAGES = ("seed", "premise", "cast", "world", "volume_outline", "chapter_table")
@@ -83,6 +87,11 @@ DEMO_RULES: List[Dict[str, Any]] = [
     ("W-R003", "寒铁锻造至少三日；新断口必有锉痕，旧断口发暗。", "设定"),
     ("W-R004", "顾宅书房只有一把钥匙，钥匙始终在沈砚身上。", "设定"),
     ("W-R005", "檀香只随南洋商船入城，本城半年只到过一批。", "设定"),
+]
+
+DEMO_GEOGRAPHY: List[Dict[str, Any]] = [
+    {"id": "W-G001", "name": "青石巷顾宅", "description": "两进院落，前院账房，后院柴房与厨房。"},
+    {"id": "W-G002", "name": "城外义庄", "description": "停灵之处，沈崇的棺木停在这里。"},
 ]
 
 DEMO_THREADS: List[Dict[str, Any]] = [
@@ -249,6 +258,217 @@ def _deterministic_chapters(chapters: int, words_per_chapter: int) -> List[Dict[
     return plans
 
 
+# --------------------------------------------------------------------------- 阶段状态
+
+
+def _stage_state(store: ProjectStore) -> Dict[str, Any]:
+    return read_json(os.path.join(store.paths.outline_dir, "stage_state.json"), {}) or {"stages": {}}
+
+
+def _record_stage(store: ProjectStore, stage: str, *, source: str, path: str = "",
+                  degraded: Optional[List[str]] = None, extra: Optional[Dict[str, Any]] = None) -> None:
+    state = _stage_state(store)
+    stages = state.setdefault("stages", {})
+    stages[stage] = {
+        "source": source,
+        "path": path,
+        "degraded": list(degraded or []),
+        "updated_at": now_iso(),
+        **(extra or {}),
+    }
+    state["updated_at"] = now_iso()
+    atomic_write_json(os.path.join(store.paths.outline_dir, "stage_state.json"), state)
+
+
+# --------------------------------------------------------------------------- architect 调用
+
+
+def _call_architect(store: ProjectStore, router: Any, stage: str, prompt: str,
+                    fallback: Dict[str, Any], *, chapters: int,
+                    words_per_chapter: int) -> Tuple[Optional[Dict[str, Any]], str, List[str]]:
+    """调用 architect 角色；任何失败都返回 (None, "deterministic", 降级原因)。"""
+    if router is None:
+        return None, "deterministic", []
+    request = LLMRequest(
+        role="architect",
+        task="architect",
+        system=templates.SYSTEM_ARCHITECT,
+        user=prompt,
+        chapter=0,
+        expect_json=True,
+        meta={
+            "stage": stage,
+            "fallback": fallback,
+            "chapters": chapters,
+            "words_per_chapter": words_per_chapter,
+            "seed_text": store.seed_text()[:400],
+        },
+    )
+    try:
+        response = router.call(request)
+    except PolicyBlockedError:
+        return None, "deterministic", ["architect_policy_blocked"]
+    except LLMError as error:
+        return None, "deterministic", [f"architect_failed:{error.kind}"]
+    data = first_json_object(getattr(response, "text", "") or "")
+    if not isinstance(data, dict):
+        return None, "deterministic", ["architect_invalid_json"]
+    return data, "llm", []
+
+
+def _normalize_characters(raw: Any, fallback: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    notes: List[str] = []
+    characters: List[Dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return [dict(item) for item in fallback], ["architect_cast_not_list"]
+    seen_ids = set()
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict) or not str(item.get("name") or "").strip():
+            notes.append(f"character[{index}]_missing_name")
+            continue
+        char_id = str(item.get("id") or f"C-{index + 1:03d}")
+        if char_id in seen_ids:
+            notes.append(f"character[{index}]_duplicate_id")
+            continue
+        seen_ids.add(char_id)
+        inventory = [
+            {"item": str(inv.get("item")), "state": str(inv.get("state") or "normal"),
+             "description": str(inv.get("description") or "")}
+            for inv in (item.get("inventory") or [])
+            if isinstance(inv, dict) and inv.get("item")
+        ]
+        character = bible.make_character(
+            char_id,
+            str(item["name"]).strip(),
+            aliases=[str(a) for a in (item.get("aliases") or [])],
+            status=str(item.get("status") or "alive"),
+            location=str(item.get("location") or ""),
+            description=str(item.get("description") or ""),
+            body_state=str(item.get("body_state") or ""),
+            psychology=str(item.get("psychology") or ""),
+            role=str(item.get("role") or ""),
+            inventory=inventory,
+            first_chapter=1,
+        )
+        character["source"] = "architect"
+        characters.append(character)
+    if len(characters) < 2:
+        return [dict(item) for item in fallback], notes + ["architect_cast_incomplete"]
+    return characters, notes
+
+
+def _normalize_rules(raw: Any, fallback: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+    notes: List[str] = []
+    rules: List[Dict[str, Any]] = []
+    if isinstance(raw, list):
+        for index, item in enumerate(raw):
+            if not isinstance(item, dict) or not str(item.get("statement") or "").strip():
+                notes.append(f"rule[{index}]_missing_statement")
+                continue
+            rules.append(bible.make_rule(
+                str(item.get("id") or f"W-R{index + 1:03d}"),
+                str(item["statement"]).strip(),
+                rule_type=str(item.get("type") or "设定"),
+                hard=bool(item.get("hard", True)),
+            ))
+    if not rules:
+        return [dict(item) for item in fallback], [], notes + ["architect_world_incomplete"]
+    return rules, [], notes
+
+
+def _normalize_volumes(raw: Dict[str, Any], chapters: int) -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
+    notes: List[str] = []
+    volumes: List[Dict[str, Any]] = []
+    for index, item in enumerate(raw.get("volumes") or []):
+        if not isinstance(item, dict) or not str(item.get("title") or "").strip():
+            notes.append(f"volume[{index}]_missing_title")
+            continue
+        rng = item.get("chapter_range") or [1, max(chapters, 12)]
+        try:
+            start, end = int(rng[0]), int(rng[1])
+        except (TypeError, ValueError, IndexError):
+            notes.append(f"volume[{index}]_bad_range")
+            continue
+        if end < start:
+            start, end = min(start, end), max(start, end)
+        volumes.append({
+            "id": str(item.get("id") or f"V{index + 1}"),
+            "title": str(item["title"]).strip(),
+            "goal": str(item.get("goal") or ""),
+            "chapter_range": [start, end],
+            "status": str(item.get("status") or "detailed"),
+        })
+    if not volumes:
+        return _deterministic_volumes(chapters), _deterministic_arcs(chapters), notes + ["architect_volumes_incomplete"]
+
+    arcs: List[Dict[str, Any]] = []
+    for index, item in enumerate(raw.get("arcs") or []):
+        if not isinstance(item, dict):
+            continue
+        rng = item.get("chapter_range") or volumes[0]["chapter_range"]
+        try:
+            start, end = int(rng[0]), int(rng[1])
+        except (TypeError, ValueError, IndexError):
+            start, end = volumes[0]["chapter_range"]
+        arcs.append({
+            "id": str(item.get("id") or f"A{index + 1}"),
+            "volume_id": str(item.get("volume_id") or volumes[0]["id"]),
+            "goal": str(item.get("goal") or ""),
+            "chapter_range": [start, end],
+            "status": str(item.get("status") or "detailed"),
+        })
+    if not arcs:
+        arcs = [{
+            "id": "A1",
+            "volume_id": volumes[0]["id"],
+            "goal": "主线推进",
+            "chapter_range": list(volumes[0]["chapter_range"]),
+            "status": "detailed",
+        }]
+    return {"schema_version": 1, "volumes": volumes}, {"schema_version": 1, "arcs": arcs}, notes
+
+
+def _normalize_chapters(raw: Any, count: int, words_per_chapter: int,
+                        *, source: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+    fallback = _deterministic_chapters(count, words_per_chapter)
+    notes: List[str] = []
+    plans: List[Dict[str, Any]] = []
+    previous_time = None
+    for index in range(1, count + 1):
+        base = dict(fallback[index - 1])
+        item = raw[index - 1] if isinstance(raw, list) and index - 1 < len(raw) else None
+        item = item if isinstance(item, dict) else {}
+        for key in ("title", "goal", "conflict", "turn", "hook", "location"):
+            if str(item.get(key) or "").strip():
+                base[key] = str(item[key]).strip()
+        if isinstance(item.get("characters_involved"), list) and item["characters_involved"]:
+            base["characters_involved"] = [str(name) for name in item["characters_involved"]]
+        if isinstance(item.get("key_items"), list) and item["key_items"]:
+            base["key_items"] = [str(name) for name in item["key_items"]]
+        if item.get("word_target"):
+            try:
+                base["word_target"] = max(200, int(item["word_target"]))
+            except (TypeError, ValueError):
+                notes.append(f"chapter_{index}_bad_word_target")
+        if item.get("pov"):
+            base["pov"] = str(item["pov"])
+
+        story_time = str(item.get("story_time") or "").strip()
+        parsed = rule_checks.parse_story_time(story_time) if story_time else None
+        if story_time and parsed is None:
+            notes.append(f"chapter_{index}_story_time_invalid")
+        if parsed is None:
+            story_time = _story_time(index)
+        elif previous_time is not None and parsed <= previous_time:
+            notes.append(f"chapter_{index}_story_time_regression")
+            story_time = _story_time(index)
+        base["story_time"] = story_time
+        previous_time = rule_checks.parse_story_time(story_time)
+        base["source"] = source
+        plans.append(base)
+    return plans, notes
+
+
 # --------------------------------------------------------------------------- 入口
 
 
@@ -270,77 +490,198 @@ def run_stage(store: ProjectStore, stage: str, *, chapters: int = 3,
     if stage == "seed":
         path = os.path.join(store.paths.outline_dir, "seed.json")
         if os.path.exists(path) and not force:
-            return {"stage": stage, "path": path, "reused": True}
-        payload = _deterministic_seed(seed_text, genre)
-        return {"stage": stage, "path": _write_stage(store, "seed.json", payload), "reused": False}
+            source = (_stage_state(store)["stages"].get(stage) or {}).get("source") or "existing"
+            return {"stage": stage, "path": path, "reused": True, "source": source}
+        fallback = _deterministic_seed(seed_text, genre)
+        data, source, degraded = _call_architect(
+            store, router, stage,
+            templates.architect_seed_prompt(seed_text, genre, chapters, words_per_chapter),
+            fallback, chapters=chapters, words_per_chapter=words_per_chapter,
+        )
+        payload = dict(fallback)
+        if source == "llm":
+            if not str((data or {}).get("logline") or "").strip():
+                source = "deterministic"
+                degraded.append("architect_seed_invalid")
+            else:
+                for key in ("logline", "protagonist", "desire", "obstacle", "unique_setting",
+                            "risk_level"):
+                    if (data or {}).get(key):
+                        payload[key] = data[key]
+        payload.update({"schema_version": 1, "genre": genre, "source": source,
+                        "created_at": payload.get("created_at") or now_iso()})
+        written = _write_stage(store, "seed.json", payload)
+        _record_stage(store, stage, source=source, path=written, degraded=degraded)
+        return {"stage": stage, "path": written, "reused": False, "source": source,
+                "degraded": degraded}
 
     if stage == "premise":
         path = os.path.join(store.paths.outline_dir, "premise.json")
         if os.path.exists(path) and not force:
-            return {"stage": stage, "path": path, "reused": True}
+            source = (_stage_state(store)["stages"].get(stage) or {}).get("source") or "existing"
+            return {"stage": stage, "path": path, "reused": True, "source": source}
         seed = store.outline_seed() or _deterministic_seed(seed_text, genre)
-        payload = _deterministic_premise(seed, genre)
-        return {"stage": stage, "path": _write_stage(store, "premise.json", payload), "reused": False}
+        fallback = _deterministic_premise(seed, genre)
+        data, source, degraded = _call_architect(
+            store, router, stage, templates.architect_premise_prompt(seed, genre), fallback,
+            chapters=chapters, words_per_chapter=words_per_chapter,
+        )
+        payload = dict(fallback)
+        if source == "llm":
+            if not str((data or {}).get("premise") or "").strip():
+                source = "deterministic"
+                degraded.append("architect_premise_invalid")
+            else:
+                for key in ("premise", "themes", "compass", "tone"):
+                    if (data or {}).get(key):
+                        payload[key] = data[key]
+        payload.update({"schema_version": 1, "genre": genre, "source": source,
+                        "created_at": payload.get("created_at") or now_iso()})
+        written = _write_stage(store, "premise.json", payload)
+        _record_stage(store, stage, source=source, path=written, degraded=degraded)
+        return {"stage": stage, "path": written, "reused": False, "source": source,
+                "degraded": degraded}
 
     if stage == "cast":
         docs = bible.load_bible_docs(store.root) if bible.bible_exists(store.root) else None
-        if docs and docs["characters"].get("characters"):
-            return {"stage": stage, "reused": True, "characters": len(docs["characters"]["characters"])}
-        characters = [
-            bible.make_character(
-                item["id"],
-                item["name"],
-                aliases=item.get("aliases"),
-                status=item.get("status", "alive"),
-                location=item.get("location", ""),
-                description=item.get("description", ""),
-                body_state=item.get("body_state", ""),
-                psychology=item.get("psychology", ""),
-                role=item.get("role", ""),
-                inventory=item.get("inventory"),
-                first_chapter=1,
-            )
-            for item in DEMO_CAST
-        ]
-        _ensure_bible(store, characters=characters, rules=[], threads=[], plan=[], merge=True)
-        return {"stage": stage, "reused": False, "characters": len(characters)}
+        if docs and docs["characters"].get("characters") and not force:
+            source = (_stage_state(store)["stages"].get(stage) or {}).get("source") or "existing"
+            return {"stage": stage, "reused": True, "source": source,
+                    "characters": len(docs["characters"]["characters"])}
+        fallback = [dict(item) for item in DEMO_CAST]
+        seed = store.outline_seed() or _deterministic_seed(seed_text, genre)
+        premise = store.outline_premise() or _deterministic_premise(seed, genre)
+        data, source, degraded = _call_architect(
+            store, router, stage, templates.architect_cast_prompt(seed, premise, chapters),
+            {"characters": fallback}, chapters=chapters, words_per_chapter=words_per_chapter,
+        )
+        characters = fallback
+        if source == "llm":
+            characters, notes = _normalize_characters((data or {}).get("characters"), fallback)
+            degraded.extend(notes)
+            if notes and characters == fallback:
+                source = "deterministic"
+        if force and docs:
+            docs["characters"]["characters"] = characters
+            bible.save_bible_docs(store.root, docs)
+        else:
+            _ensure_bible(store, characters=characters, rules=[], threads=[], plan=[], merge=True)
+        written = _write_stage(store, "cast.json", {"characters": characters, "source": source})
+        _record_stage(store, stage, source=source, path=written, degraded=degraded,
+                      extra={"characters": len(characters)})
+        return {"stage": stage, "reused": False, "characters": len(characters),
+                "source": source, "degraded": degraded, "path": written}
 
     if stage == "world":
         docs = bible.load_bible_docs(store.root) if bible.bible_exists(store.root) else None
-        if docs and docs["world"].get("rules"):
-            return {"stage": stage, "reused": True, "rules": len(docs["world"]["rules"])}
-        rules = [bible.make_rule(rid, statement, rule_type=rule_type, hard=True)
-                 for rid, statement, rule_type in DEMO_RULES]
-        geography = [
-            {"id": "W-G001", "name": "青石巷顾宅", "description": "两进院落，前院账房，后院柴房与厨房。",
-             "distance_days": {}, "source_chapter": None},
-            {"id": "W-G002", "name": "城外义庄", "description": "停灵之处，沈崇的棺木停在这里。",
-             "distance_days": {}, "source_chapter": None},
-        ]
-        _ensure_bible(store, characters=[], rules=rules, threads=[], plan=[], geography=geography, merge=True)
-        return {"stage": stage, "reused": False, "rules": len(rules)}
+        if docs and docs["world"].get("rules") and not force:
+            source = (_stage_state(store)["stages"].get(stage) or {}).get("source") or "existing"
+            return {"stage": stage, "reused": True, "source": source,
+                    "rules": len(docs["world"]["rules"])}
+        fallback_rules = [bible.make_rule(rid, statement, rule_type=rule_type, hard=True)
+                          for rid, statement, rule_type in DEMO_RULES]
+        fallback_geography = [dict(item) for item in DEMO_GEOGRAPHY]
+        seed = store.outline_seed() or _deterministic_seed(seed_text, genre)
+        premise = store.outline_premise() or _deterministic_premise(seed, genre)
+        data, source, degraded = _call_architect(
+            store, router, stage, templates.architect_world_prompt(seed, premise),
+            {"rules": fallback_rules, "geography": fallback_geography},
+            chapters=chapters, words_per_chapter=words_per_chapter,
+        )
+        rules, geography = fallback_rules, fallback_geography
+        if source == "llm":
+            rules, _ignored, notes = _normalize_rules((data or {}).get("rules"), fallback_rules)
+            degraded.extend(notes)
+            if notes and rules == fallback_rules:
+                source = "deterministic"
+            candidate = (data or {}).get("geography")
+            if isinstance(candidate, list) and candidate:
+                normalized = [
+                    {"id": str(item.get("id") or f"W-G{idx + 1:03d}"),
+                     "name": str(item.get("name") or "").strip(),
+                     "description": str(item.get("description") or "")}
+                    for idx, item in enumerate(candidate)
+                    if isinstance(item, dict) and str(item.get("name") or "").strip()
+                ]
+                if normalized:
+                    geography = normalized
+        if force and docs:
+            docs["world"]["rules"] = rules
+            docs["world"]["geography"] = geography
+            bible.save_bible_docs(store.root, docs)
+        else:
+            _ensure_bible(store, characters=[], rules=rules, threads=[], plan=[],
+                          geography=geography, merge=True)
+        written = _write_stage(store, "world.json",
+                               {"rules": rules, "geography": geography, "source": source})
+        _record_stage(store, stage, source=source, path=written, degraded=degraded,
+                      extra={"rules": len(rules)})
+        return {"stage": stage, "reused": False, "rules": len(rules), "source": source,
+                "degraded": degraded, "path": written}
 
     if stage == "volume_outline":
         volumes_path = os.path.join(store.paths.outline_dir, "volumes.json")
         arcs_path = os.path.join(store.paths.outline_dir, "arcs.json")
         if os.path.exists(volumes_path) and os.path.exists(arcs_path) and not force:
-            return {"stage": stage, "reused": True}
-        _write_stage(store, "volumes.json", _deterministic_volumes(chapters))
-        _write_stage(store, "arcs.json", _deterministic_arcs(chapters))
-        return {"stage": stage, "reused": False}
+            source = (_stage_state(store)["stages"].get(stage) or {}).get("source") or "existing"
+            return {"stage": stage, "reused": True, "source": source}
+        seed = store.outline_seed() or _deterministic_seed(seed_text, genre)
+        premise = store.outline_premise() or _deterministic_premise(seed, genre)
+        fallback_volumes = _deterministic_volumes(chapters)
+        fallback_arcs = _deterministic_arcs(chapters)
+        data, source, degraded = _call_architect(
+            store, router, stage, templates.architect_volumes_prompt(seed, premise),
+            {"volumes": fallback_volumes["volumes"], "arcs": fallback_arcs["arcs"]},
+            chapters=chapters, words_per_chapter=words_per_chapter,
+        )
+        volumes, arcs = fallback_volumes, fallback_arcs
+        if source == "llm":
+            volumes, arcs, notes = _normalize_volumes(data or {}, chapters)
+            degraded.extend(notes)
+            if notes and volumes == fallback_volumes:
+                source = "deterministic"
+        volumes = {**volumes, "source": source, "created_at": volumes.get("created_at") or now_iso()}
+        arcs = {**arcs, "source": source, "created_at": arcs.get("created_at") or now_iso()}
+        _write_stage(store, "volumes.json", volumes)
+        written = _write_stage(store, "arcs.json", arcs)
+        _record_stage(store, stage, source=source, path=written, degraded=degraded)
+        return {"stage": stage, "reused": False, "source": source, "degraded": degraded,
+                "volumes": len(volumes.get("volumes") or [])}
 
     # chapter_table
-    if store.paths.chapters_json and os.path.exists(store.paths.chapters_json) and not force:
-        return {"stage": stage, "reused": True, "chapters": len(store.chapter_plans())}
-    plans = _deterministic_chapters(chapters, words_per_chapter)
-    store.save_outline(plans, meta={"volume": 1, "arc": 1, "generated_by": "ainovel/stages"})
-    name_to_id = {char["name"]: char["id"] for char in DEMO_CAST}
+    if os.path.exists(store.paths.chapters_json) and not force:
+        source = (_stage_state(store)["stages"].get(stage) or {}).get("source") or "existing"
+        return {"stage": stage, "reused": True, "source": source,
+                "chapters": len(store.chapter_plans())}
+    seed = store.outline_seed() or _deterministic_seed(seed_text, genre)
+    fallback = _deterministic_chapters(chapters, words_per_chapter)
+    data, source, degraded = _call_architect(
+        store, router, stage,
+        templates.architect_chapters_prompt(seed, store.outline_volumes(), chapters),
+        {"chapters": fallback}, chapters=chapters, words_per_chapter=words_per_chapter,
+    )
+    plans = fallback
+    if source == "llm":
+        plans, notes = _normalize_chapters((data or {}).get("chapters"), chapters,
+                                           words_per_chapter, source="llm")
+        degraded.extend(notes)
+        if not plans:
+            plans = fallback
+            source = "deterministic"
+    store.save_outline(plans, meta={"volume": 1, "arc": 1, "generated_by": "ainovel/stages",
+                                    "source": source})
+    docs = bible.load_bible_docs(store.root) if bible.bible_exists(store.root) else None
+    name_to_id = {char["name"]: char["id"]
+                  for char in ((docs or {}).get("characters", {}).get("characters") or [])}
+    if not name_to_id:
+        name_to_id = {char["name"]: char["id"] for char in DEMO_CAST}
     _ensure_bible(
         store,
         characters=[],
         rules=[],
-        threads=[bible.make_thread(t["id"], t["title"], detail=t["detail"], setup_chapter=t["setup_chapter"],
-                                   due=t["due"]) for t in DEMO_THREADS],
+        threads=[bible.make_thread(t["id"], t["title"], detail=t["detail"],
+                                   setup_chapter=t["setup_chapter"], due=t["due"])
+                 for t in DEMO_THREADS],
         plan=[
             bible.make_chapter_plan_entry(
                 p["chapter"], title=p["title"],
@@ -353,7 +694,10 @@ def run_stage(store: ProjectStore, stage: str, *, chapters: int = 3,
         ],
         merge=True,
     )
-    return {"stage": stage, "reused": False, "chapters": len(plans)}
+    _record_stage(store, stage, source=source, path=store.paths.chapters_json, degraded=degraded,
+                  extra={"chapters": len(plans)})
+    return {"stage": stage, "reused": False, "chapters": len(plans), "source": source,
+            "degraded": degraded}
 
 
 def _ensure_bible(store: ProjectStore, *, characters: List[Dict[str, Any]], rules: List[Dict[str, Any]],
@@ -410,11 +754,18 @@ def create_project(
     store.ensure_layout()
 
     settings = dict(DEFAULT_SETTINGS)
+    retrieval = {**DEFAULT_SETTINGS["retrieval"]}
+    retrieval["embedding"] = dict(DEFAULT_SETTINGS["retrieval"]["embedding"])
+    retrieval["chunking"] = dict(DEFAULT_SETTINGS["retrieval"]["chunking"])
+    retrieval["rerank"] = dict(DEFAULT_SETTINGS["retrieval"]["rerank"])
+    # mock demo 固定本地向量库，避免测试依赖 chromadb；真实项目默认 auto
+    retrieval["backend"] = "local" if provider == "mock" else "auto"
     settings.update(
         {
             "word_target": words_per_chapter,
             "context_window": 32768 if provider == "mock" else 65536,
             "reserved_output": 4096,
+            "retrieval": retrieval,
         }
     )
     project = {
@@ -442,12 +793,29 @@ def create_project(
     atomic_write_json(store.paths.style_json, default_style_profile())
     atomic_write_json(os.path.join(store.paths.index_dir, "meta.json"), index_meta(store))
 
+    router = None
+    if provider == "mock":
+        from ..llm.mock import MockProvider
+        from ..llm.router import RoleRouter
+
+        router = RoleRouter(roles, providers={"mock": MockProvider("mock")})
+
     results = []
     for stage in STAGES:
         results.append(
-            run_stage(store, stage, chapters=chapters, words_per_chapter=words_per_chapter, genre=genre)
+            run_stage(store, stage, chapters=chapters, words_per_chapter=words_per_chapter,
+                      genre=genre, router=router)
         )
-    return {"project_dir": store.root, "settings": settings, "stages": results}
+
+    index_state: Dict[str, Any]
+    try:
+        from ..retrieval import ensure_index
+
+        index_state = ensure_index(store)
+    except Exception as error:  # 索引失败不能阻断项目初始化
+        index_state = {"ok": False, "reason": f"{type(error).__name__}: {error}"}
+    return {"project_dir": store.root, "settings": settings, "stages": results,
+            "index": index_state}
 
 
 def _derive_title(seed_text: str) -> str:

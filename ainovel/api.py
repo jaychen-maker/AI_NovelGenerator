@@ -12,7 +12,6 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .domain import AuditReport, ContextPack, RunReport
 from .engine.chapter import ChapterRunner
-from .engine.indexer import rebuild_index
 from .engine.stages import DEFAULT_SEED, STAGES, create_project as _create_project, run_stage as _run_stage
 from .errors import AinovelError, ProjectError
 from .llm.budget import Budget
@@ -34,7 +33,8 @@ __all__ = [
     "status",
     "cost_report",
     "estimate",
-    "rebuild_index",
+    "rebuild_index_api",
+    "index_status_api",
 ]
 
 
@@ -176,12 +176,19 @@ def run(
 
 
 def run_stage(project_dir: str, stage: str, *, chapters: int = 3, words_per_chapter: int = 1200,
-              genre: str = "悬疑", force: bool = False) -> Dict[str, Any]:
+              genre: str = "悬疑", force: bool = False,
+              provider: Optional[str] = None, use_llm: bool = True) -> Dict[str, Any]:
+    """单阶段重跑。use_llm=False 时只走确定性模板（离线/无密钥）。"""
     store = ProjectStore(project_dir)
     if not store.exists():
         raise ProjectError(f"项目不存在：{store.root}")
+    router = None
+    if use_llm:
+        effective = provider or ("mock" if store.load().get("provider") == "mock" else None)
+        journal = Journal(store)
+        router, _lock = build_router(store, provider=effective, journal=journal)
     return _run_stage(store, stage, chapters=chapters, words_per_chapter=words_per_chapter,
-                      genre=genre, force=force)
+                      genre=genre, force=force, router=router)
 
 
 def build_context(project_dir: str, chapter: int, *, budget: Optional[int] = None) -> ContextPack:
@@ -191,11 +198,13 @@ def build_context(project_dir: str, chapter: int, *, budget: Optional[int] = Non
     if budget:
         budget_obj.window = int(budget)
     from .context.assembler import build_context as _build
-    from .engine.indexer import build_query, search_index
+    from .engine.indexer import build_query
+    from .retrieval import ensure_index, search
 
     projection = bible.project_state(store.root, max(0, chapter - 1))
-    retrieval = search_index(store, build_query(plan, projection), chapter=chapter)
-    return _build(store, chapter, budget=budget_obj, plan=plan, retrieval=retrieval)
+    ensure_index(store)
+    retrieved = search(store, build_query(plan, projection), chapter=chapter)
+    return _build(store, chapter, budget=budget_obj, plan=plan, retrieval=retrieved.hits)
 
 
 def audit_chapter(project_dir: str, chapter: int) -> AuditReport:
@@ -270,4 +279,12 @@ def estimate(project_dir: str, chapters: Any) -> Dict[str, Any]:
 
 
 def rebuild_index_api(project_dir: str) -> Dict[str, Any]:
-    return rebuild_index(ProjectStore(project_dir))
+    from .retrieval import rebuild
+
+    return rebuild(ProjectStore(project_dir), reason="api_rebuild")
+
+
+def index_status_api(project_dir: str) -> Dict[str, Any]:
+    from .retrieval import index_status
+
+    return index_status(ProjectStore(project_dir))

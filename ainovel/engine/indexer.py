@@ -111,13 +111,11 @@ def update_index(store: ProjectStore, chapter: int, text: str) -> Dict[str, Any]
     meta = index_meta(store)
     meta.update(
         {
-            "schema": 1,
+            "schema": int(meta.get("schema") or 1),
             "backend": "keyword-bigram",
             "chunking": {"size": CHUNK_SIZE, "overlap": CHUNK_OVERLAP},
             "chapters_indexed": len({row.get("chapter") for row in rows}),
             "updated_at": now_iso(),
-            "embedding": None,
-            "note": "v0.1 关键词索引；替换向量库时需重建（index/meta.json 签名）",
         }
     )
     atomic_write_json(_meta_path(store), meta)

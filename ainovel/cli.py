@@ -109,6 +109,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
             words_per_chapter=args.words,
             genre=args.genre,
             force=args.force,
+            provider=args.provider,
+            use_llm=not args.offline,
         )
     )
     return 0
@@ -120,7 +122,10 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_index(args: argparse.Namespace) -> int:
-    _print(api.rebuild_index_api(args.project))
+    if args.status:
+        _print(api.index_status_api(args.project))
+    else:
+        _print(api.rebuild_index_api(args.project))
     return 0
 
 
@@ -175,12 +180,15 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--count", type=int, default=3)
     plan.add_argument("--words", type=int, default=1200)
     plan.add_argument("--genre", default="悬疑")
+    plan.add_argument("--provider", default=None, help="mock | local | cloud | binding 名")
+    plan.add_argument("--offline", action="store_true", help="不调用模型，只用确定性模板")
     plan.add_argument("--force", action="store_true")
     plan.set_defaults(func=cmd_plan)
 
-    index = sub.add_parser("index", help="索引维护")
+    index = sub.add_parser("index", help="索引维护（向量 + 关键词）")
     index.add_argument("--project", required=True)
-    index.add_argument("--rebuild", action="store_true")
+    index.add_argument("--rebuild", action="store_true", help="全量重建三个集合")
+    index.add_argument("--status", action="store_true", help="查看后端、签名与各集合条数")
     index.set_defaults(func=cmd_index)
 
     status = sub.add_parser("status", help="项目进度与统计")

@@ -222,6 +222,87 @@ def _summary_json(meta: Dict[str, Any]) -> str:
     )
 
 
+def _architect_json(meta: Dict[str, Any]) -> str:
+    """六阶段扩写的 mock 产物。
+
+    优先回显调用方给的 architect_response / fallback（阶段模块会把确定性模板
+    作为 fallback 传进来，保证 mock demo 内容稳定）；没有时按 stage 给通用 JSON。
+    """
+    for key in ("architect_response", "fallback"):
+        payload = meta.get(key)
+        if isinstance(payload, dict) and payload:
+            return json.dumps(payload, ensure_ascii=False)
+
+    stage = str(meta.get("stage") or "")
+    chapters = int(meta.get("chapters") or 3)
+    words = int(meta.get("words_per_chapter") or 1200)
+    seed_text = str(meta.get("seed_text") or "").strip().replace("\n", " ")[:160]
+    logline = seed_text or "一个普通人在旧城里被卷进一桩旧案，必须在真相与安稳之间选择。"
+
+    if stage == "seed":
+        payload = {
+            "logline": logline,
+            "protagonist": "主角",
+            "desire": "查清旧案真相",
+            "obstacle": "对手掌握关键证据并不断试探",
+            "unique_setting": "旧城的雨夜与一封信",
+            "risk_level": "low",
+        }
+    elif stage == "premise":
+        payload = {
+            "premise": f"{logline}故事从中段的一次试探开始，主角先被误导，再发现关键物证，"
+                       "最终在公开真相与保住身边人之间做出选择。",
+            "themes": ["信任", "代价"],
+            "compass": "终局：主角公开真相，代价是失去旧身份。",
+            "tone": "克制冷硬",
+        }
+    elif stage == "cast":
+        payload = {
+            "characters": [
+                {"id": "C-001", "name": "主角", "role": "protagonist", "status": "alive",
+                 "location": "旧城", "description": "谨慎，习惯先听完再开口。"},
+                {"id": "C-002", "name": "对手", "role": "rival", "status": "alive",
+                 "location": "旧城", "description": "掌控旧案的关键证据。"},
+            ]
+        }
+    elif stage == "world":
+        payload = {
+            "rules": [
+                {"id": "W-R001", "statement": "旧城入夜后宵禁，街上只有巡夜人。", "type": "时间"},
+                {"id": "W-R002", "statement": "关键物证只有一件，且不可复制。", "type": "设定"},
+            ],
+            "geography": [
+                {"id": "W-G001", "name": "旧城", "description": "两进院落与一条石巷。"},
+            ],
+        }
+    elif stage == "volume_outline":
+        payload = {
+            "volumes": [{"id": "V1", "title": "第一卷", "goal": "查清旧案的第一层",
+                         "chapter_range": [1, max(chapters, 12)], "status": "detailed"}],
+            "arcs": [{"id": "A1", "volume_id": "V1", "goal": "从被动卷入到主动查案",
+                      "chapter_range": [1, max(chapters, 12)], "status": "detailed"}],
+        }
+    elif stage == "chapter_table":
+        payload = {"chapters": [
+            {
+                "chapter": index,
+                "title": f"第{index}章",
+                "goal": "推进主线并查一条线索",
+                "conflict": "要不要把线索交出去",
+                "turn": "线索指向意料之外的人",
+                "hook": "门外多了一双湿鞋",
+                "characters_involved": ["主角", "对手"],
+                "location": "旧城",
+                "story_time": f"第{index}日 黄昏",
+                "word_target": words,
+            }
+            for index in range(1, chapters + 1)
+        ]}
+    else:
+        payload = {"ok": True, "stage": stage}
+    return json.dumps(payload, ensure_ascii=False)
+
+
 class MockProvider:
     """确定性 mock：同一输入永远同一输出，便于断点与重复提交测试。"""
 
@@ -235,12 +316,14 @@ class MockProvider:
         latency_ms: int = 3,
         draft_text: Optional[str] = None,
         reviewer_issues: Optional[List[Dict[str, Any]]] = None,
+        overrides: Optional[Dict[str, str]] = None,
     ) -> None:
         self.label = label
         self.failures: Dict[str, Any] = dict(failures or {})
         self.latency_ms = latency_ms
         self.draft_text = draft_text
         self.reviewer_issues = reviewer_issues
+        self.overrides: Dict[str, str] = dict(overrides or {})
         self.calls: List[Dict[str, Any]] = []
 
     def _maybe_fail(self, task: str, binding: ModelBinding, request: LLMRequest) -> None:
@@ -271,7 +354,11 @@ class MockProvider:
 
         meta = request.meta or {}
         task = request.task
-        if task == "plan":
+        text = self.overrides.get(task)
+        if text is not None:
+            if not text.strip():
+                raise error_for_kind("empty", "mock override 为空", provider=self.label, model=binding.model)
+        elif task == "plan":
             text = _plan_json(meta)
         elif task == "draft":
             text = self.draft_text if self.draft_text is not None else _draft_text(meta)
@@ -284,7 +371,7 @@ class MockProvider:
         elif task in ("summary", "summarize"):
             text = _summary_json(meta)
         elif task == "architect":
-            text = json.dumps(meta.get("architect_response") or {}, ensure_ascii=False)
+            text = _architect_json(meta)
         else:
             text = json.dumps({"ok": True, "task": task}, ensure_ascii=False)
 
