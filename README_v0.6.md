@@ -1,11 +1,34 @@
-# ainovel v0.7.1 —— 真实小模型自检修复 / 分段写作 / 去重与兜底
+# ainovel v0.7.2 —— 阶段失败终止 / 正文净化 / 近似重复 / 落账闭环
 
 v0.6 补齐 v0.5 留下的四块核心能力，让「写—改—对比—恢复」成为完整闭环；
 v0.6.1 修数据安全、流式终态、依赖体积与文档；
 v0.6.2 修嵌入依赖回归与账本损坏未阻断提交；
 v0.6.3 修检索重建失败中断与可选依赖体积口径；
 v0.7.0 修实机反馈的「配置看不懂、结果看不清」问题，并把自检做成一条命令；
-v0.7.1 修云端真实小模型（Qwen2.5-3B / Ollama CPU）自检暴露的硬伤。
+v0.7.1 修云端真实小模型（Qwen2.5-3B / Ollama CPU）自检暴露的硬伤；
+v0.7.2 用同一个 3B 重跑，逐条堵死仍然跑出 1/3 committed 的路径。
+
+## v0.7.2 修复
+
+- **P0-1 章表失败必须终止**：自检阶段异常立即结束，rc≠0，不进入写章，报告写明失败
+  阶段；真实 provider 下人物表为空、或只有「主角／对手」占位、或本章出场人物全是占位，
+  `ChapterRunner` 直接报错，不再带着 init 占位章表写作；
+- **P0-2 清掉残留 demo 文案**：分卷/分弧确定性回退改为从中性 logline 推导，删除
+  「第一卷 檀香 / 账房 / 苏明远」；`mock` 默认地点从「青石巷」改为「旧城」；全库
+  demo 词只出现在 `DEMO_*` 常量与显式 demo 分支；
+- **P0-3 审校不再一票否决**：只有硬规则（`rule.dead_character`、`rule.item_unavailable`、
+  `rule.location_teleport`、`rule.time_regression`）能阻断 commit；reviewer major 只进
+  `needs_review` 与 `review_codes`；定位不到段落的 reviewer 条目降为 minor，不参与 gate；
+- **P0-4 正文净化**：`C-xxx` 能映射就换成人名，映射不到删该句并记录；丢弃引号不完整、
+  以逗号/顿号/开引号结尾的截断残句；prompt 同时出现真名与「主角／对手」时只保留真名，
+  正文里的占位名也替换为真名；
+- **P0-5 近似重复**：段级 3-gram Jaccard ≥0.8 或最长公共子串 ≥40 字即判重，保留先出现
+  者；与近 3 章终稿比对；修订输出命中则拒绝并保留原文；
+- **P0-6 空段与超时**：分段首段空输出先缩短 prompt、降温重试一次，仍空则回退单次整章
+  生成；`style_detect` 限制 `max_tokens` 并设 60s 超时，超时降级为规则检测；
+- **P0-7 账本落账**：participants 的「未知」解析为 cast 或丢弃；提交后把 delta 的
+  advance/payoff 写进 `threads.json` 的 status 与 history，把 state_changes 应用到
+  `characters.json` 并留 `state_history`；投影层对已应用增量做幂等保护。
 
 ## v0.7.1 修复（P0 优先，按优先级）
 

@@ -182,11 +182,13 @@ class RoleRouter:
                         bindings = local_rest
                         policy_switched = True
                         break
-                    if error.kind in (KIND_RATE_LIMIT, KIND_TIMEOUT) and attempt < self.max_attempts:
+                    if error.kind in (KIND_RATE_LIMIT, KIND_TIMEOUT) and attempt < self.max_attempts \
+                            and not request.no_retry:
                         if self.retry_delay:
                             time.sleep(self.retry_delay)
                         continue
-                    if error.kind == KIND_INVALID_JSON and attempt < self.max_attempts:
+                    if error.kind == KIND_INVALID_JSON and attempt < self.max_attempts \
+                            and not request.no_retry:
                         continue
                     if error.kind == KIND_AUTH:
                         self._emit(

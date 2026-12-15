@@ -25,6 +25,7 @@ from ..errors import (
     InvalidJSONError,
     LLMError,
     PolicyBlockedError,
+    ProjectError,
 )
 from ..llm.budget import Budget
 from ..llm.router import ChapterPolicyLock, RoleRouter
@@ -37,6 +38,7 @@ from ..quality.reviser import (
     apply_revisions,
     dedupe_paragraphs,
     issues_for_revision,
+    quotes_balanced,
     revision_blocks,
 )
 from ..retrieval import ensure_index as ensure_retrieval_index
@@ -61,8 +63,10 @@ from ..util import (
 from .extract import DeltaExtractor
 from .indexer import build_query, update_index
 
-PROMPT_VERSION = "ainovel-v0.7.1"
-PLAN_LEVEL_CODES = {"rule.location_teleport", "rule.time_regression", "rule.foreshadow_overdue"}
+PROMPT_VERSION = "ainovel-v0.7.2"
+# v0.7.2：只有这些硬规则能阻断提交；审校/文风类一律只记 needs_review
+HARD_GATE_CODES = {"rule.dead_character", "rule.item_unavailable",
+                   "rule.location_teleport", "rule.time_regression"}
 
 
 class ChapterRunner:
@@ -141,6 +145,12 @@ class ChapterRunner:
             return self._block_commit(chapter, state, started, ledger_error, degraded,
                                       calls_before=calls_before)
 
+        # 0.1) 真实模型不得拿占位设定开写（v0.7.2）
+        placeholder_error = self._writable_guard(chapter)
+        if placeholder_error:
+            raise ProjectError(f"占位章表不允许进入写作：{placeholder_error}；"
+                               "请先重跑 cast 与 chapter_table 阶段")
+
         # 1) context
         pack, ctx_hash = self._ensure_context(chapter, plan_row, guidance, word_target, degraded)
         self._mark(state, "context", ctx_hash)
@@ -178,8 +188,21 @@ class ChapterRunner:
                                 issues=len(report.issues), degraded=degraded)
 
         # 5) revise（只改问题段落）
+        pre_revise_text = text
         text, report, revisions = self._revise(chapter, text, report, plan_row, prev_plan, word_target,
                                                max_rounds, degraded)
+        # v0.7.2：修订后再净化与近似重复检查，命中就保留原文段落
+        text, sanitized = self._sanitize_prose(text, degraded, chapter=chapter)
+        text, removed = dedupe_paragraphs(text, external=self._recent_paragraphs(chapter))
+        if removed:
+            degraded.append(f"post_revise_duplicate_removed:{removed}")
+        if count_cjk_words(text) < 120 and count_cjk_words(pre_revise_text) >= 120:
+            text = pre_revise_text
+            degraded.append("post_revise_cleaned_all_kept_original")
+        if sanitized or removed:
+            reviewer_issues = [i for i in report.issues if i.kind == "reviewer"]
+            report = self._detect(chapter, text, plan_row, prev_plan, degraded, with_llm=False)
+            report.issues.extend(reviewer_issues)
         draft_hash = sha1_of(text)
         self._mark(state, "revise", draft_hash, rounds=revisions)
         self._mark(state, "audit", draft_hash, artifact=store.paths.audit_json(chapter))
@@ -201,7 +224,9 @@ class ChapterRunner:
             )
 
         style_pending = [i for i in report.issues
-                         if i.kind in ("style", "detect") and i.severity in ("blocker", "major")]
+                         if (i.kind in ("style", "detect")
+                             or (i.kind == "reviewer" and i.severity in ("blocker", "major")))
+                         and i.severity in ("blocker", "major")]
         review_codes = sorted({i.code for i in style_pending})
         state["needs_review"] = bool(review_codes)
         state["review_codes"] = review_codes
@@ -225,6 +250,32 @@ class ChapterRunner:
             return str(error)
         except Exception as error:  # 账本适配层其它读取异常也按降级处理
             return f"{type(error).__name__}: {error}"
+        return ""
+
+    def _writable_guard(self, chapter: int) -> str:
+        """真实 provider 下，人物或章表仍是占位内容时拒绝写作（返回原因）。"""
+        if self.store.is_demo():
+            return ""
+        try:
+            bindings = self.router.bindings_for("writer")
+        except Exception:
+            bindings = []
+        if not bindings or all(getattr(item, "provider", "") == "mock" for item in bindings):
+            return ""
+        try:
+            docs = bible.load_bible_docs(self.store.root) if bible.bible_exists(self.store.root) else {}
+        except BibleDegradedError:
+            return ""
+        names = [str(char.get("name") or "").strip()
+                 for char in ((docs.get("characters") or {}).get("characters") or [])
+                 if char.get("name")]
+        if not names:
+            return "人物表为空"
+        if all(name in self.PLACEHOLDER_NAMES for name in names):
+            return f"人物表仍是占位（{'、'.join(names)}）"
+        involved = [str(item) for item in (self.store.chapter_plan(chapter).get("characters_involved") or [])]
+        if not involved or all(name in self.PLACEHOLDER_NAMES for name in involved):
+            return f"第 {chapter} 章出场人物仍是占位（{'、'.join(involved) or '空'}）"
         return ""
 
     def _block_commit(self, chapter: int, state: Dict[str, Any], started: float, reason: str,
@@ -353,31 +404,35 @@ class ChapterRunner:
                           if isinstance(beat, dict) else str(beat))
             for idx, beat in enumerate(beats, 1)
         )
-        context_text = pack.render() + "\n\n" + beat_block
+        context_text = self._strip_placeholders(pack.render() + "\n\n" + beat_block)
         segments: List[Dict[str, Any]] = []
         if segment_mode:
-            text, segments = self._draft_by_segments(chapter, pack, beats, word_target, degraded)
+            segmented = self._draft_by_segments(chapter, pack, beats, word_target, degraded)
+            if segmented is None:
+                degraded.append("segment_first_empty_fallback_single")
+                text = self._single_draft(chapter, plan_obj, context_text, word_target)
+            else:
+                text, segments = segmented
         else:
-            user = templates.draft_prompt(context_text, chapter, word_target)
-            meta = {
-                "chapter": chapter,
-                "plan": plan_obj,
-                "chapter_plan": plan_obj,
-                "characters": self._cast_for_meta(chapter),
-                "location": self.store.chapter_plan(chapter).get("location"),
-                "word_target": word_target,
-                "banned_words": self.style_profile.get("banned_words") or [],
-            }
-            response = self._call("writer", "draft", templates.SYSTEM_WRITER, user,
-                                  chapter=chapter, meta=meta)
-            text = strip_markdown_headings(response.text).strip()
-            if len(text) < 120:
-                raise LLMError("草稿过短，疑似被截断", kind="empty", provider=response.provider,
-                               model=response.model)
+            text = self._single_draft(chapter, plan_obj, context_text, word_target)
 
-        text, removed = dedupe_paragraphs(text)
+        raw_text = text
+        text, removed = dedupe_paragraphs(text, external=self._recent_paragraphs(chapter))
         if removed:
             degraded.append(f"duplicate_paragraphs_removed:{removed}")
+        text, sanitized = self._sanitize_prose(text, degraded, chapter=chapter)
+        if sanitized:
+            text, removed = dedupe_paragraphs(text)
+            if removed:
+                degraded.append(f"sanitize_duplicate_removed:{removed}")
+        if count_cjk_words(text) < 120 and count_cjk_words(raw_text) >= 120:
+            internal_text, _ = dedupe_paragraphs(raw_text)
+            if self._recent_paragraphs(chapter) and count_cjk_words(internal_text) >= 120:
+                # 只剩跨章近似重复：拒绝把重复章当新章提交
+                raise LLMError("整章与近 3 章高度重复，已拒绝提交", kind="empty")
+            # 去重/净化把正文删空时回退原文，避免整章空稿
+            text = raw_text
+            degraded.append("dedupe_all_removed_kept_original")
         words = count_cjk_words(text)
         if words < word_target * 0.5:
             degraded.append(f"draft_short：{words} 字 < 目标 {word_target} 的 50%")
@@ -394,6 +449,26 @@ class ChapterRunner:
         versions.record_version(self.store, chapter, text, "draft",
                                 note="引擎生成草稿", source="engine")
         return text, draft_hash, segments
+
+    def _single_draft(self, chapter: int, plan_obj: Dict[str, Any], context_text: str,
+                      word_target: int) -> str:
+        user = templates.draft_prompt(context_text, chapter, word_target)
+        meta = {
+            "chapter": chapter,
+            "plan": plan_obj,
+            "chapter_plan": plan_obj,
+            "characters": self._cast_for_meta(chapter),
+            "location": self.store.chapter_plan(chapter).get("location"),
+            "word_target": word_target,
+            "banned_words": self.style_profile.get("banned_words") or [],
+        }
+        response = self._call("writer", "draft", templates.SYSTEM_WRITER, user,
+                              chapter=chapter, meta=meta)
+        text = strip_markdown_headings(response.text).strip()
+        if len(text) < 120:
+            raise LLMError("草稿过短，疑似被截断", kind="empty", provider=response.provider,
+                           model=response.model)
+        return text
 
     # ------------------------------------------------------------------ 分段写作
     SEGMENT_MIN_WORDS = 600
@@ -412,7 +487,7 @@ class ChapterRunner:
 
     def _draft_by_segments(self, chapter: int, pack: ContextPack, beats: List[Any],
                            word_target: int, degraded: List[str]
-                           ) -> Tuple[str, List[Dict[str, Any]]]:
+                           ) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
         """按节拍分段写作：每拍 600–900 字，不足补拍，超过上限停止并标记。"""
         plan_row = self.store.chapter_plan(chapter)
         beats = [dict(beat) for beat in beats if isinstance(beat, dict)] or \
@@ -425,7 +500,7 @@ class ChapterRunner:
                             min(self.SEGMENT_MAX_WORDS, int(word_target / max(1, len(beats)))))
         min_words = int(word_target * 0.9)
         max_words = int(word_target * 2.5)
-        context_text = pack.render()
+        context_text = self._strip_placeholders(pack.render())
         rows: List[Dict[str, Any]] = []
         texts: List[str] = []
         total = 0
@@ -471,7 +546,29 @@ class ChapterRunner:
                 if texts:
                     degraded.append(f"segment_aborted:beat_{index + 1}")
                     break
-                raise LLMError("分段写作首段失败", kind="empty")
+                # v0.7.2：首段空输出 → 缩短 prompt、降温再试一次；仍空则回退整章单次生成
+                try:
+                    short_user = templates.segment_prompt(
+                        context_text[-800:], chapter, 1, len(beats), beat, "", segment_words)
+                    response = self._call(
+                        "writer", f"segment_{index + 1}", templates.SYSTEM_WRITER, short_user,
+                        chapter=chapter, max_output=max(1200, segment_words * 2), temperature=0.2,
+                        meta={"chapter": chapter, "plan": {"beats": [beat]},
+                              "chapter_plan": plan_row, "word_target": segment_words,
+                              "segment": {"index": 1, "total": len(beats), "short_prompt": True}},
+                    )
+                    piece = strip_markdown_headings(response.text).strip()
+                    if count_cjk_words(piece) < 120:
+                        piece = ""
+                    else:
+                        attempt += 1
+                except PolicyBlockedError:
+                    raise
+                except LLMError as error:
+                    degraded.append(f"segment_short_prompt_failed:{error.kind}")
+                if not piece:
+                    degraded.append("segment_first_empty")
+                    return None
             piece_words = count_cjk_words(piece)
             rows.append({
                 "index": index + 1,
@@ -508,6 +605,112 @@ class ChapterRunner:
         rows = self.router.calls[start:]
         return sum(int(row.get("prompt_tokens") or 0) + int(row.get("completion_tokens") or 0)
                    for row in rows)
+
+    # ------------------------------------------------------------------ 正文净化与近似重复
+    PLACEHOLDER_NAMES = {"主角", "对手", "配角", "路人", "角色A", "角色B"}
+    _ID_IN_TEXT = re.compile(r"C-\d{3}")
+
+    def _cast_index(self) -> Tuple[Dict[str, str], List[str]]:
+        """id/姓名/别名 → 真名；返回 (映射, 真名列表)。"""
+        mapping: Dict[str, str] = {}
+        names: List[str] = []
+        try:
+            docs = bible.load_bible_docs(self.store.root) if bible.bible_exists(self.store.root) else {}
+        except BibleDegradedError:
+            docs = {}
+        for char in ((docs.get("characters") or {}).get("characters") or []):
+            name = str(char.get("name") or "").strip()
+            char_id = str(char.get("id") or "").strip()
+            if not name:
+                continue
+            names.append(name)
+            if char_id:
+                mapping[char_id] = name
+            mapping[name] = name
+            for alias in char.get("aliases") or []:
+                mapping[str(alias)] = name
+        return mapping, names
+
+    def _real_cast(self) -> List[str]:
+        _mapping, names = self._cast_index()
+        real = [name for name in names if name not in self.PLACEHOLDER_NAMES]
+        return real or names
+
+    def _strip_placeholders(self, text: str) -> str:
+        """prompt 里同时有真名与占位名时，只保留真名。"""
+        real = self._cast_index()[1]
+        real = [name for name in real if name not in self.PLACEHOLDER_NAMES]
+        if not real:
+            return text
+        lead = real[0]
+        rival = real[1] if len(real) > 1 else lead
+        return (text or "").replace("主角", lead).replace("对手", rival)
+
+    def _sanitize_prose(self, text: str, degraded: List[str], *, chapter: int = 0
+                        ) -> Tuple[str, bool]:
+        """写作后处理：占位名→真名、C-xxx→人名（映射不到删句）、丢弃截断残句。"""
+        mapping, names = self._cast_index()
+        real = [name for name in names if name not in self.PLACEHOLDER_NAMES]
+        changed = False
+        if real:
+            lead = real[0]
+            rival = real[1] if len(real) > 1 else ""
+            if "主角" in text:
+                text = text.replace("主角", lead)
+                changed = True
+                degraded.append("placeholder_replaced:主角")
+            if rival and "对手" in text:
+                text = text.replace("对手", rival)
+                changed = True
+                degraded.append("placeholder_replaced:对手")
+
+        paragraphs = [para for _s, _e, para in style_checks.split_paragraphs(text)]
+        kept: List[str] = []
+        for index, para in enumerate(paragraphs):
+            sentences = re.split(r"(?<=[。！？!?…])", para)
+            rebuilt: List[str] = []
+            dropped_sentence = False
+            for sentence in sentences:
+                for char_id in self._ID_IN_TEXT.findall(sentence):
+                    name = mapping.get(char_id)
+                    if name:
+                        sentence = sentence.replace(char_id, name)
+                        changed = True
+                        degraded.append(f"prose_id_replaced:{char_id}")
+                    else:
+                        dropped_sentence = True
+                        degraded.append(f"prose_id_dropped:{char_id}")
+                        break
+                if dropped_sentence:
+                    continue
+                rebuilt.append(sentence)
+            candidate = "".join(rebuilt).strip()
+            if not candidate:
+                if para.strip():
+                    degraded.append("prose_empty_paragraph_dropped")
+                continue
+            truncated = not quotes_balanced(candidate) or candidate.endswith(
+                ("，", "、", "“", "「", "『"))
+            if index == len(paragraphs) - 1 and candidate.endswith("："):
+                truncated = True
+            if truncated:
+                degraded.append("prose_truncated_dropped")
+                continue
+            kept.append(candidate)
+        cleaned = "\n\n".join(kept)
+        if cleaned != text:
+            changed = True
+        return cleaned, changed
+
+    def _recent_paragraphs(self, chapter: int, lookback: int = 3) -> List[str]:
+        """近 3 章终稿段落，用于跨章近似重复检查。"""
+        paragraphs: List[str] = []
+        for previous in range(max(1, chapter - lookback), chapter):
+            path = self.store.paths.final_md(previous)
+            if not os.path.exists(path):
+                continue
+            paragraphs.extend(para for _s, _e, para in style_checks.split_paragraphs(read_text(path)))
+        return paragraphs
 
     def _ensure_audit(self, chapter: int, text: str, plan_row: Dict[str, Any],
                       prev_plan: Optional[Dict[str, Any]], draft_hash: str,
@@ -559,11 +762,21 @@ class ChapterRunner:
             user = templates.style_prompt(chapter, text, self._style_brief())
             system = templates.SYSTEM_REVIEWER
         try:
-            response = self._call(role, task, system, user, chapter=chapter, expect_json=True,
-                                  meta={"chapter": chapter, "issues": []})
+            if role == "style_detector":
+                # 文风检测只做提示：限制输出长度并加 60s 超时，超时降级为规则检测
+                response = self._call(role, task, system, user, chapter=chapter, expect_json=True,
+                                      meta={"chapter": chapter, "issues": []},
+                                      max_output=1200, temperature=0.2, timeout=60.0,
+                                      no_retry=True)
+            else:
+                response = self._call(role, task, system, user, chapter=chapter, expect_json=True,
+                                      meta={"chapter": chapter, "issues": []})
         except PolicyBlockedError:
             raise
         except LLMError as error:
+            if role == "style_detector" and error.kind in ("timeout", "network"):
+                degraded.append(f"style_detect_timeout：已降级为规则检测（{error.kind}）")
+                return []
             degraded.append(f"{task}_degraded:{error.kind}")
             return []
         data = first_json_object(response.text)
@@ -583,10 +796,14 @@ class ChapterRunner:
             severity = str(raw.get("severity") or "major").lower()
             if severity not in ("blocker", "major", "minor"):
                 severity = "major"
+            if paragraph is None and severity != "minor":
+                # 定位不到段落的审校条目不能改稿，降为 minor，不参与 gate
+                severity = "minor"
+                degraded.append(f"{role}_unlocated_downgraded")
             issues.append(
                 Issue(
                     code=f"{role}.{raw.get('type') or 'issue'}",
-                    kind="reviewer",
+                    kind="reviewer" if role == "reviewer" else "detect",
                     severity=severity,
                     message=str(raw.get("message") or raw.get("type") or "审校问题"),
                     paragraph=paragraph,
@@ -655,7 +872,8 @@ class ChapterRunner:
             rejections: List[Dict[str, Any]] = []
             new_text, replaced = apply_revisions(current_text, data["paragraphs"],
                                                  expected=expected, already=revised_indices,
-                                                 rejections=rejections)
+                                                 rejections=rejections,
+                                                 blocked=self._recent_paragraphs(chapter))
             for item in rejections:
                 degraded.append(f"revise_rejected:{item.get('reason')}:{item.get('index')}")
             if replaced:
@@ -735,6 +953,11 @@ class ChapterRunner:
             payload = {k: v for k, v in delta.items() if k != "l0"}
             try:
                 bible.append_delta(store.root, payload)
+                try:
+                    bible_stats = bible.apply_delta_to_bible(store.root, payload)
+                    state.setdefault("ledger_applied", bible_stats)
+                except Exception as error:  # 静态账本写回失败不丢增量，但如实降级
+                    degraded.append(f"ledger_apply_failed:{type(error).__name__}")
             except FileExistsError:
                 existing = read_json(delta_path, {}) or {}
                 if bible.canonical_delta(existing) == bible.canonical_delta(payload):
@@ -820,13 +1043,19 @@ class ChapterRunner:
 
     # ------------------------------------------------------------------ 工具
     def _call(self, role: str, task: str, system: str, user: str, *, chapter: int,
-              expect_json: bool = False, meta: Optional[Dict[str, Any]] = None):
+              expect_json: bool = False, meta: Optional[Dict[str, Any]] = None,
+              max_output: Optional[int] = None, temperature: Optional[float] = None,
+              timeout: Optional[float] = None, no_retry: bool = False):
         request = LLMRequest(
             role=role,
             task=task,
             system=system,
             user=user,
             chapter=chapter,
+            max_output=max_output,
+            temperature=temperature,
+            timeout=timeout,
+            no_retry=no_retry,
             expect_json=expect_json,
             meta=meta or {},
         )
@@ -881,13 +1110,14 @@ class ChapterRunner:
 
     @staticmethod
     def _should_gate(issue: Issue) -> bool:
-        """能靠改段落修复的问题才 gate；计划层面与文风提示只展示不阻塞。
+        """只有硬规则能阻断 commit（v0.7.2）。
 
-        v0.7.1：style/detect 类问题最高 major，永不阻塞 commit。
+        死者出场、时间倒退、道具已毁、地点瞬移属于事实冲突，必须人工处理；
+        reviewer/文风类问题最高只记 needs_review，不阻断成稿。
         """
-        if issue.kind in ("style", "detect"):
+        if issue.kind != "rule":
             return False
-        return issue.code not in PLAN_LEVEL_CODES
+        return issue.code in HARD_GATE_CODES
 
     def _report_from_dict(self, chapter: int, data: Dict[str, Any]) -> AuditReport:
         issues: List[Issue] = []

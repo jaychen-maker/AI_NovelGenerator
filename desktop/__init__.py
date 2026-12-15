@@ -6,5 +6,5 @@
 所有写作、审校、章表与项目状态都走 `ainovel.api` 与 `ainovel.store`。
 """
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 __all__ = ["__version__"]

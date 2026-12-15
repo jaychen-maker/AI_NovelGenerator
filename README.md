@@ -2,16 +2,16 @@
 
 [中文文档](./README_zh-CN.md) | English
 
-> **Current version: v0.7.1.** The maintained app is the PySide6 desktop client +
+> **Current version: v0.7.2.** The maintained app is the PySide6 desktop client +
 > `ainovel` engine. See **[README_v0.6.md](./README_v0.6.md)** and
 > **[使用说明.md](./使用说明.md)** for the current install, features, and tests.
-> v0.7.0 reworks the settings page (real connection test, model list, validation,
-> Mock demo banner), adds a persistent status banner across the app, and ships
-> `python -m ainovel.selftest` for a 3-chapter end-to-end health check with an
-> HTML report. v0.7.1 fixes what a real 3B local model exposed: style issues never
-> block a commit, the chapter table never falls back to built-in samples,
-> beat-by-beat segmented writing is implemented, revisions are de-duplicated and
-> quote-checked, and extraction failures fall back to a deterministic delta.
+> v0.7.2 closes the paths a real 3B rerun exposed: stage failure aborts before any
+> chapter is written, placeholder casts refuse to start writing, demo copy is gone
+> from volume fallbacks, reviewer majors never veto a commit, prose is sanitized
+> (C-xxx ids, truncated sentences, placeholder names), near-duplicate paragraphs are
+> caught within and across chapters (also after revision), empty first segments fall
+> back to single-shot drafting, style_detect has a timeout, and deltas are applied to
+> threads.json / characters.json history.
 > `main.py` / `ui/` (CustomTkinter) below is historical code: it is not installed
 > by `requirements.txt` and is no longer supported. To experiment anyway, install
 > `requirements-legacy.txt` first.

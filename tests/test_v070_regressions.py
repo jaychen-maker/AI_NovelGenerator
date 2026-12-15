@@ -34,9 +34,68 @@ PROSE = (
 class _Handler(BaseHTTPRequestHandler):
     mode = "ok"
     requests: list = []
+    DETAILS = [
+        "檐水顺着瓦沟滴到石阶上，声音一下轻一下重",
+        "楼道的灯灭了一盏，墙上的影子跟着短了半截",
+        "风把窗纸吹得鼓起，又慢慢贴回木框上",
+        "远处电梯响了一声，停在没人按过的楼层",
+        "桌上的茶凉透了，杯底留着一圈浅褐色的印",
+        "雨点打在铁皮雨棚上，先是密，后来稀了",
+        "旧钟走到整点，却没有响，只抖了一下指针",
+        "纸页翻过去又翻回来，边角被手指磨得发毛",
+        "巷口的狗叫了两声，随后整条街都安静下来",
+        "雾气贴着地面走，把门槛淹掉了半寸",
+        "钢笔在纸上停住，墨点慢慢洇开成一个圆",
+        "门轴缺了油，推开时发出一声短促的响",
+    ]
 
     def log_message(self, *args):  # 静音
         return
+
+    @staticmethod
+    def _stage_content(user: str) -> str:
+        """按 architect 阶段返回合法 JSON，让自检走到真实写章路径（v0.7.2）。"""
+        import re
+
+        if "设计 3–6 个核心人物" in user:
+            return json.dumps({"characters": [
+                {"id": "C-001", "name": "周牧", "aliases": [], "role": "protagonist",
+                 "status": "alive", "location": "华联大厦", "description": "账务经理，谨慎。",
+                 "body_state": "", "psychology": "想查清旧账", "inventory": []},
+                {"id": "C-002", "name": "陈叔", "aliases": [], "role": "rival",
+                 "status": "alive", "location": "华联大厦", "description": "旧同事。",
+                 "body_state": "", "psychology": "试探周牧", "inventory": []},
+            ]}, ensure_ascii=False)
+        if "设计世界观硬规则" in user:
+            return json.dumps({
+                "rules": [{"id": "W-R001", "statement": "入夜后大厦只留一个门。", "type": "时间"}],
+                "geography": [{"id": "W-G001", "name": "华联大厦", "description": "旧写字楼。"}],
+            }, ensure_ascii=False)
+        if "前两卷与首弧" in user:
+            return json.dumps({
+                "volumes": [{"id": "V1", "title": "第一卷", "goal": "查清旧账",
+                             "chapter_range": [1, 12], "status": "detailed"}],
+                "arcs": [{"id": "A1", "volume_id": "V1", "goal": "从旧账查到第一层真相",
+                          "chapter_range": [1, 3], "status": "detailed"}],
+            }, ensure_ascii=False)
+        if "把首弧拆成" in user:
+            count = int(re.search(r"拆成 (\d+) 章", user).group(1)) if re.search(r"拆成 (\d+) 章", user) else 3
+            chapters = [{"chapter": index, "title": f"第{index}章", "goal": f"周牧推进第{index}步",
+                         "conflict": "周牧与陈叔互相试探", "turn": "旧账里出现新的签名",
+                         "hook": "周牧在账册背面发现一行字", "characters_involved": ["周牧", "陈叔"],
+                         "location": "华联大厦", "story_time": f"第{index}日 黄昏",
+                         "word_target": 400} for index in range(1, count + 1)]
+            return json.dumps({"chapters": chapters}, ensure_ascii=False)
+        if "把用户输入扩写成故事种子" in user:
+            return json.dumps({"logline": "周牧在华联大厦接手旧账，发现一笔对不上的款子。",
+                               "protagonist": "周牧", "desire": "查清旧账",
+                               "obstacle": "陈叔掌握关键凭证", "unique_setting": "旧账册",
+                               "risk_level": "low"}, ensure_ascii=False)
+        if "400–500 字梗概" in user:
+            return json.dumps({"premise": "周牧接手旧账后发现一笔对不上的款子，开始暗中核对凭证。",
+                               "themes": ["信任"], "compass": "查到第一层真相",
+                               "tone": "冷硬"}, ensure_ascii=False)
+        return ""
 
     def _send(self, code: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -63,7 +122,25 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path.endswith("/chat/completions"):
             if _Handler.mode == "auth":
                 return self._send(401, {"error": {"message": "invalid api key"}})
-            content = PROSE if _Handler.mode == "prose" else "ok"
+            if _Handler.mode == "prose":
+                messages = payload.get("messages") or []
+                user = next((item.get("content") or "" for item in messages
+                             if item.get("role") == "user"), "")
+                stage_content = _Handler._stage_content(user)
+                content = stage_content or PROSE
+                if not stage_content and ("写正文" in user or "只写第" in user):
+                    # 不同章/不同节拍给出不同细节，避免触发跨章近似重复（v0.7.2）
+                    import re
+
+                    chapter = re.search(r"第 (\d+) 章", user)
+                    segment = re.search(r"第 (\d+)/(\d+) 个节拍", user)
+                    key = (int(chapter.group(1)) if chapter else 0) * 3 + \
+                        (int(segment.group(1)) if segment else 0)
+                    tag = _Handler.DETAILS[key % len(_Handler.DETAILS)]
+                    content = "\n\n".join(paragraph.replace("。", f"。{tag}。", 1)
+                                          for paragraph in PROSE.split("\n\n"))
+            else:
+                content = "ok"
             return self._send(200, {
                 "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 12, "completion_tokens": 80},
@@ -334,7 +411,7 @@ def test_selftest_writes_report_with_local_http(mock_server, tmp_path):
         assert item["text"].strip()
 
     degraded = " ".join(result["degraded"])
-    assert "architect_invalid_json" in degraded or "plan_llm_failed" in degraded
+    assert "stage_failed" not in degraded
 
     report_path = out_dir / "report.html"
     metrics_path = out_dir / "metrics.json"
@@ -441,5 +518,5 @@ def test_version_is_v070():
     import ainovel
     import desktop
 
-    assert ainovel.__version__ == "0.7.1"
-    assert desktop.__version__ == "0.7.1"
+    assert ainovel.__version__ == "0.7.2"
+    assert desktop.__version__ == "0.7.2"

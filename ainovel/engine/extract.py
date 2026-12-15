@@ -276,7 +276,8 @@ def repair_extraction(data: Any, *, chapter: int,
     return fixed, notes
 
 
-def normalize_delta(data: Dict[str, Any], chapter: int, *, source: str = "llm") -> Dict[str, Any]:
+def normalize_delta(data: Dict[str, Any], chapter: int, *, source: str = "llm",
+                    projection: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     payload = {key: data.get(key) for key in (
         "events", "state_changes", "relation_changes", "new_entities", "threads", "world_claims",
     ) if key in data}
@@ -287,6 +288,22 @@ def normalize_delta(data: Dict[str, Any], chapter: int, *, source: str = "llm") 
     payload.setdefault("new_entities", [])
     payload.setdefault("threads", {"opened": [], "advanced": [], "closed": []})
     payload.setdefault("world_claims", [])
+    # v0.7.2：participants 里的「未知」解析为 cast，解析不到就丢弃
+    chars = _character_ids(projection or {})
+    for event in payload["events"]:
+        if not isinstance(event, dict) or not isinstance(event.get("participants"), list):
+            continue
+        cleaned: List[str] = []
+        for item in event["participants"]:
+            key = str(item or "").strip()
+            if not key or key.lower() in ("未知", "unknown", "?", "none", "null"):
+                continue
+            resolved = chars.get(key)
+            if resolved is None and projection:
+                continue
+            if resolved and resolved not in cleaned:
+                cleaned.append(resolved)
+        event["participants"] = cleaned
     payload["source"] = source
     return payload
 
@@ -431,7 +448,7 @@ class DeltaExtractor:
                 outcome.degraded.append("extract_schema_invalid")
                 continue
 
-            delta = normalize_delta(data, chapter)
+            delta = normalize_delta(data, chapter, projection=projection)
             ledger_errors = [i for i in bible.validate_delta(delta) if i.get("level") == "ERROR"]
             if ledger_errors:
                 outcome.errors.append("ledger:" + str(ledger_errors[:3]))
@@ -448,7 +465,8 @@ class DeltaExtractor:
             if repaired is not None:
                 problems = validate_extraction(repaired, chapter=chapter, projection=projection)
                 if not problems:
-                    delta = normalize_delta(repaired, chapter, source="llm_repaired")
+                    delta = normalize_delta(repaired, chapter, source="llm_repaired",
+                                            projection=projection)
                     ledger_errors = [i for i in bible.validate_delta(delta) if i.get("level") == "ERROR"]
                     if not ledger_errors:
                         outcome.delta = delta

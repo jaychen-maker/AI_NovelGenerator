@@ -55,6 +55,22 @@ _PARAGRAPHS = [
 ]
 
 
+_CHAPTER_TAGS = [
+    "檐水顺着瓦沟滴到石阶上，声音一下轻一下重",
+    "楼道的灯灭了一盏，墙上的影子跟着短了半截",
+    "风把窗纸吹得鼓起，又慢慢贴回木框上",
+    "远处电梯响了一声，停在没人按过的楼层",
+    "桌上的茶凉透了，杯底留着一圈浅褐色的印",
+    "雨点打在铁皮雨棚上，先是密，后来稀了",
+    "旧钟走到整点，却没有响，只抖了一下指针",
+    "纸页翻过去又翻回来，边角被手指磨得发毛",
+    "巷口的狗叫了两声，随后整条街都安静下来",
+    "雾气贴着地面走，把门槛淹掉了半寸",
+    "钢笔在纸上停住，墨点慢慢洇开成一个圆",
+    "门轴缺了油，推开时发出一声短促的响",
+]
+
+
 def _ensure_period(text: str) -> str:
     text = (text or "").strip()
     if not text:
@@ -77,13 +93,18 @@ def _draft_text(meta: Dict[str, Any]) -> str:
     if not beats:
         goal = _ensure_period(str(chapter_plan.get("goal") or chapter_plan.get("title") or "他把线索收好"))
         beats = [goal]
+    # 每章加入不同细节，避免连续章节正文近似重复（v0.7.2 跨章查重）
+    chapter_no = int(meta.get("chapter") or 0)
+    if chapter_no:
+        tag = _CHAPTER_TAGS[(chapter_no - 1) % len(_CHAPTER_TAGS)]
+        beats = [f"{beat}{tag}。" for beat in beats]
 
     characters = [c for c in (meta.get("characters") or []) if isinstance(c, dict)]
     names = [c.get("name") for c in characters if c.get("name") and c.get("status") != "dead"]
     if not names:
         names = ["主角"]
     item = meta.get("key_item") or (chapter_plan.get("key_items") or ["铜钥匙"])[0]
-    loc = meta.get("location") or chapter_plan.get("location") or "青石巷"
+    loc = meta.get("location") or chapter_plan.get("location") or "旧城"
     target_chars = int(meta.get("word_target") or 1500)
     count = max(6, min(30, int(target_chars / 54) + 1))
 

@@ -34,20 +34,68 @@ def _norm(text: str) -> str:
     return _WS_RE.sub("", text or "")
 
 
-def dedupe_paragraphs(text: str) -> Tuple[str, int]:
-    """去掉完全重复的段落（保留首次出现），返回 (新文本, 删除段数)。"""
+def _cjk_only(text: str) -> str:
+    return "".join(ch for ch in _norm(text) if "\u4e00" <= ch <= "\u9fff")
+
+
+def _ngrams(text: str, n: int = 3) -> set:
+    chars = _cjk_only(text)
+    if len(chars) < n:
+        return set()
+    return {chars[index:index + n] for index in range(len(chars) - n + 1)}
+
+
+def _lcs_length(left: str, right: str, cap: int = 40) -> int:
+    """最长公共子串长度；达到 cap 提前返回，避免长段比较过慢。"""
+    a, b = _cjk_only(left), _cjk_only(right)
+    if not a or not b:
+        return 0
+    previous = [0] * (len(b) + 1)
+    best = 0
+    for i in range(1, len(a) + 1):
+        current = [0] * (len(b) + 1)
+        for j in range(1, len(b) + 1):
+            if a[i - 1] == b[j - 1]:
+                current[j] = previous[j - 1] + 1
+                if current[j] > best:
+                    best = current[j]
+                    if best >= cap:
+                        return best
+        previous = current
+    return best
+
+
+def near_duplicate(left: str, right: str, *, threshold: float = 0.8, min_lcs: int = 40) -> bool:
+    """段级近似重复：3-gram Jaccard ≥ threshold 或最长公共子串 ≥ min_lcs 字。"""
+    if not left or not right:
+        return False
+    if _norm(left) == _norm(right):
+        return True
+    lcs = _lcs_length(left, right, cap=min_lcs)
+    if lcs >= min_lcs:
+        return True
+    left_grams, right_grams = _ngrams(left), _ngrams(right)
+    if not left_grams or not right_grams:
+        return False
+    union = left_grams | right_grams
+    return bool(union) and len(left_grams & right_grams) / len(union) >= threshold
+
+
+def dedupe_paragraphs(text: str, *, threshold: float = 0.8, min_lcs: int = 40,
+                      external: Optional[List[str]] = None) -> Tuple[str, int]:
+    """去掉完全重复与近似重复段落（保留首次出现），返回 (新文本, 删除段数)。"""
     paragraphs = [para for _start, _end, para in split_paragraphs(text)]
-    if len(paragraphs) < 2:
+    if not paragraphs:
         return text, 0
-    seen = set()
     kept: List[str] = []
+    removed = 0
+    pool = list(external or [])
     for para in paragraphs:
-        key = _norm(para)
-        if key in seen:
+        if any(near_duplicate(para, other, threshold=threshold, min_lcs=min_lcs)
+               for other in list(pool) + kept):
+            removed += 1
             continue
-        seen.add(key)
         kept.append(para)
-    removed = len(paragraphs) - len(kept)
     if not removed:
         return text, 0
     return "\n\n".join(kept), removed
@@ -83,6 +131,7 @@ def apply_revisions(
     expected: Optional[Dict[int, str]] = None,
     already: Optional[set] = None,
     rejections: Optional[List[Dict[str, Any]]] = None,
+    blocked: Optional[List[str]] = None,
 ) -> Tuple[str, int]:
     """按段号替换正文；返回 (新文本, 实际替换段数)。
 
@@ -127,9 +176,12 @@ def apply_revisions(
         if not quotes_balanced(new_text):
             reject(idx, "unbalanced_quotes")
             continue
-        key = _norm(new_text)
-        if any(_norm(other) == key for other_idx, other in enumerate(updated) if other_idx != idx):
+        if any(near_duplicate(new_text, other) for other_idx, other in enumerate(updated)
+               if other_idx != idx):
             reject(idx, "duplicate_paragraph")
+            continue
+        if any(near_duplicate(new_text, other) for other in (blocked or [])):
+            reject(idx, "cross_chapter_duplicate")
             continue
         updated[idx] = new_text
         replaced += 1

@@ -421,7 +421,7 @@ def run_selftest(
     try:
         api.create_project(project_dir, _read_seed(seed_text, seed_file), genre="悬疑",
                            chapters=chapters, words_per_chapter=words_per_chapter,
-                           provider="mock")
+                           provider="mock", bootstrap=False)
         init_ok, init_detail = True, ""
     except Exception as error:
         init_ok, init_detail = False, f"{type(error).__name__}: {error}"
@@ -440,6 +440,8 @@ def run_selftest(
         return result
 
     # 4) 种子 → 设定 → 章表（真实 architect 角色）
+    failed_stage = ""
+    failed_detail = ""
     for stage in STAGES:
         emit(f"生成阶段 {stage}…")
         step_started = time.monotonic()
@@ -459,8 +461,32 @@ def run_selftest(
               elapsed_ms=int((time.monotonic() - step_started) * 1000),
               source=str((outcome or {}).get("source") or ""),
               detail="；".join(degraded) if degraded else "")
+        if ok and kind != "mock" and str((outcome or {}).get("source") or "") != "llm":
+            # 真实 provider 下阶段降级（如人物/章表退回模板）视为失败，不带着占位继续写
+            ok = False
+            failed_detail = (f"阶段降级为 {outcome.get('source')}："
+                             + ("；".join(degraded)[:200] or "模型输出不完整"))
+            _step(result["steps"], f"阶段·{stage}", False,
+                  elapsed_ms=int((time.monotonic() - step_started) * 1000),
+                  source=str(outcome.get("source") or ""), detail=failed_detail)
         if not ok:
+            failed_stage, failed_detail = stage, str(failed_detail or detail)
             break
+
+    if failed_stage:
+        # v0.7.2：阶段失败直接终止，绝不带着 init 占位章表去写正文
+        message = f"阶段 {failed_stage} 失败：{failed_detail}"
+        result["failure"] = {"category": "pipeline", "message": message,
+                             "hint": failure_hint("pipeline")}
+        result["degraded"].append(f"stage_failed:{failed_stage}：{failed_detail[:200]}")
+        emit(f"阶段 {failed_stage} 失败，终止自检（未写任何章节）")
+        result["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        result["sections"] = _sections(result, message)
+        result["paths"] = write_report(result, out_dir)
+        result["paths"]["zip_path"] = zip_report(out_dir)
+        atomic_write_json(os.path.join(out_dir, "metrics.json"), result)
+        return result
 
     # 5) 三章定稿
     emit(f"写 {chapters} 章…")

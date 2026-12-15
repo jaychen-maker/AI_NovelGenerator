@@ -220,6 +220,98 @@ def append_delta(project_dir: str, delta: Dict[str, Any], overwrite: bool = Fals
     return _sb().append_delta(project_dir, delta, overwrite=overwrite)
 
 
+def apply_delta_to_docs(docs: Dict[str, Any], delta: Dict[str, Any]) -> Dict[str, int]:
+    """把增量应用到设定库文件结构（v0.7.2）。
+
+    - state_changes 写进 characters.json 并追加 state_history；
+    - threads 的 advance/payoff 写进 threads.json 的 status 与 history；
+    投影层对同一章同一字段做了幂等保护，不会重复记 history。
+    """
+    chapter = int(delta.get("chapter") or 0)
+    stats = {"state_changes": 0, "threads_opened": 0, "threads_advanced": 0, "threads_closed": 0}
+    characters = docs.setdefault("characters", {}).setdefault("characters", [])
+    char_by_id = {str(char.get("id")): char for char in characters if isinstance(char, dict)}
+    for change in delta.get("state_changes") or []:
+        if not isinstance(change, dict):
+            continue
+        char = char_by_id.get(str(change.get("char") or ""))
+        field_name = str(change.get("field") or "")
+        if char is None or not field_name:
+            continue
+        old_value = char.get(field_name)
+        char[field_name] = change.get("to")
+        history = char.setdefault("state_history", [])
+        if not any(item.get("chapter") == chapter and item.get("field") == field_name
+                   for item in history if isinstance(item, dict)):
+            history.append({
+                "chapter": chapter,
+                "field": field_name,
+                "from": old_value,
+                "to": change.get("to"),
+                "cause": change.get("cause", ""),
+                "evidence": change.get("evidence", ""),
+            })
+        stats["state_changes"] += 1
+
+    threads = docs.setdefault("threads", {}).setdefault("threads", [])
+    thread_by_id = {str(item.get("id")): item for item in threads if isinstance(item, dict)}
+    operations = delta.get("threads") or {}
+    for item in operations.get("opened") or []:
+        if isinstance(item, str):
+            item = {"id": item, "title": item}
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        thread_id = str(item["id"])
+        if thread_id in thread_by_id:
+            continue
+        thread = {
+            "id": thread_id,
+            "kind": item.get("kind", "foreshadow"),
+            "title": item.get("title", ""),
+            "detail": item.get("detail", ""),
+            "setup_chapter": chapter,
+            "due": item.get("due", [None, None]),
+            "status": "open",
+            "payoff_chapter": None,
+            "history": [],
+        }
+        threads.append(thread)
+        thread_by_id[thread_id] = thread
+        stats["threads_opened"] += 1
+    for key, stat_key in (("advanced", "threads_advanced"), ("closed", "threads_closed")):
+        for item in operations.get(key) or []:
+            thread_id = str((item.get("id") if isinstance(item, dict) else item) or "")
+            thread = thread_by_id.get(thread_id)
+            if thread is None:
+                continue
+            history = thread.setdefault("history", [])
+            already = any(row.get("chapter") == chapter and row.get("change") == key
+                          for row in history if isinstance(row, dict))
+            if key == "advanced":
+                if thread.get("status") == "open":
+                    thread["status"] = "advanced"
+            else:
+                thread["status"] = "paid"
+                thread["payoff_chapter"] = (item.get("payoff_chapter")
+                                            if isinstance(item, dict) else None) or chapter
+            if not already:
+                history.append({
+                    "chapter": chapter,
+                    "change": key,
+                    "evidence": (item.get("evidence") if isinstance(item, dict) else "") or "",
+                })
+            stats[stat_key] += 1
+    return stats
+
+
+def apply_delta_to_bible(project_dir: str, delta: Dict[str, Any]) -> Dict[str, int]:
+    """把增量应用回 story_bible/*.json（失败由调用方降级，不影响终稿）。"""
+    docs = load_bible_docs(project_dir)
+    stats = apply_delta_to_docs(docs, delta)
+    save_bible_docs(project_dir, docs)
+    return stats
+
+
 def validate_delta(delta: Dict[str, Any]) -> List[Dict[str, str]]:
     return _sb().validate_delta(delta)
 

@@ -1179,14 +1179,18 @@ def project_bible(bible: Dict[str, Any], deltas: Optional[List[Dict[str, Any]]] 
                 continue
             old_value = char.get(field)
             char[field] = change.get("to")
-            char.setdefault("state_history", []).append({
-                "chapter": chapter,
-                "field": field,
-                "from": old_value,
-                "to": change.get("to"),
-                "cause": change.get("cause", ""),
-                "evidence": change.get("evidence", ""),
-            })
+            history = char.setdefault("state_history", [])
+            # v0.7.2：静态账本可能已应用过本章增量，避免重复记 history
+            if not any(item.get("chapter") == chapter and item.get("field") == field
+                       for item in history if isinstance(item, dict)):
+                history.append({
+                    "chapter": chapter,
+                    "field": field,
+                    "from": old_value,
+                    "to": change.get("to"),
+                    "cause": change.get("cause", ""),
+                    "evidence": change.get("evidence", ""),
+                })
 
         for change in delta.get("relation_changes") or []:
             if not isinstance(change, dict):
@@ -1256,11 +1260,14 @@ def project_bible(bible: Dict[str, Any], deltas: Optional[List[Dict[str, Any]]] 
                 else:
                     thread["status"] = "paid"
                     thread["payoff_chapter"] = payload.get("payoff_chapter", chapter)
-                thread.setdefault("history", []).append({
-                    "chapter": chapter,
-                    "change": key,
-                    "evidence": payload.get("evidence", ""),
-                })
+                history = thread.setdefault("history", [])
+                if not any(row.get("chapter") == chapter and row.get("change") == key
+                           for row in history if isinstance(row, dict)):
+                    history.append({
+                        "chapter": chapter,
+                        "change": key,
+                        "evidence": payload.get("evidence", ""),
+                    })
 
         for entity in delta.get("new_entities") or []:
             if isinstance(entity, str):

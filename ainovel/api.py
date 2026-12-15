@@ -49,6 +49,7 @@ def create_project(
     provider: str = "mock",
     force: bool = False,
     demo: bool = False,
+    bootstrap: bool = True,
 ) -> Dict[str, Any]:
     return _create_project(
         project_dir,
@@ -59,6 +60,7 @@ def create_project(
         provider=provider,
         force=force,
         demo=demo,
+        bootstrap=bootstrap,
     )
 
 

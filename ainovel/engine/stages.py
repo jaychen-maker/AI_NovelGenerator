@@ -113,7 +113,7 @@ DEMO_THREADS: List[Dict[str, Any]] = [
     },
 ]
 
-_CHAPTER_TEMPLATES: List[Dict[str, Any]] = [
+_DEMO_CHAPTER_TEMPLATES: List[Dict[str, Any]] = [
     {
         "title": "檀香",
         "goal": "沈砚收到匿名威胁信，确认信纸上的檀香味",
@@ -153,7 +153,7 @@ _CHAPTER_TEMPLATES: List[Dict[str, Any]] = [
 def _story_time(index: int) -> str:
     """保证章与章之间时间单调递增（供时间倒退规则使用）。"""
     day = index // 2 + 1
-    slot = _CHAPTER_TEMPLATES[(index - 1) % len(_CHAPTER_TEMPLATES)]["slot"]
+    slot = _DEMO_CHAPTER_TEMPLATES[(index - 1) % len(_DEMO_CHAPTER_TEMPLATES)]["slot"]
     return f"第{day}日 {slot}"
 
 
@@ -245,15 +245,19 @@ def _deterministic_world(*, demo: bool = False) -> Dict[str, List[Dict[str, Any]
     }
 
 
-def _deterministic_volumes(chapters: int) -> Dict[str, Any]:
+def _deterministic_volumes(chapters: int, *, demo: bool = False,
+                           logline: str = "") -> Dict[str, Any]:
     total = max(chapters, 12)
+    goal = "查清父亲死因，站稳账房的位置" if demo else \
+        (f"围绕「{str(logline)[:36]}」推进第一阶段，闭合一条因果线" if logline
+         else "推进第一阶段主线，闭合一条因果线")
     return {
         "schema_version": 1,
         "volumes": [
             {
                 "id": "V1",
-                "title": "第一卷 檀香",
-                "goal": "查清父亲死因，站稳账房的位置",
+                "title": "第一卷 檀香" if demo else "第一卷",
+                "goal": goal,
                 "chapter_range": [1, total],
                 "status": "detailed",
             }
@@ -262,15 +266,19 @@ def _deterministic_volumes(chapters: int) -> Dict[str, Any]:
     }
 
 
-def _deterministic_arcs(chapters: int) -> Dict[str, Any]:
+def _deterministic_arcs(chapters: int, *, demo: bool = False,
+                        logline: str = "") -> Dict[str, Any]:
     total = max(chapters, 12)
+    goal = "从匿名信查到苏明远，再查到他背后的人" if demo else \
+        (f"从起点推进到「{str(logline)[:32]}」的第一层真相" if logline
+         else "从起点推进到第一层真相")
     return {
         "schema_version": 1,
         "arcs": [
             {
                 "id": "A1",
                 "volume_id": "V1",
-                "goal": "从匿名信查到苏明远，再查到他背后的人",
+                "goal": goal,
                 "chapter_range": [1, total],
                 "status": "detailed",
             }
@@ -301,8 +309,8 @@ def _deterministic_chapters(chapters: int, words_per_chapter: int, *, demo: bool
         cast_names = ["主角", "对手"]
     for index in range(1, chapters + 1):
         if demo:
-            template = _CHAPTER_TEMPLATES[(index - 1) % len(_CHAPTER_TEMPLATES)]
-            repeat = (index - 1) // len(_CHAPTER_TEMPLATES)
+            template = _DEMO_CHAPTER_TEMPLATES[(index - 1) % len(_DEMO_CHAPTER_TEMPLATES)]
+            repeat = (index - 1) // len(_DEMO_CHAPTER_TEMPLATES)
             title = template["title"] if repeat == 0 else f"{template['title']}·{repeat + 1}"
             goal, conflict = template["goal"], template["conflict"]
             turn, hook = template["turn"], template["hook"]
@@ -463,7 +471,8 @@ def _normalize_rules(raw: Any, fallback: List[Dict[str, Any]]) -> Tuple[List[Dic
     return rules, [], notes
 
 
-def _normalize_volumes(raw: Dict[str, Any], chapters: int) -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
+def _normalize_volumes(raw: Dict[str, Any], chapters: int, *, demo: bool = False,
+                       logline: str = "") -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
     notes: List[str] = []
     volumes: List[Dict[str, Any]] = []
     for index, item in enumerate(raw.get("volumes") or []):
@@ -486,7 +495,9 @@ def _normalize_volumes(raw: Dict[str, Any], chapters: int) -> Tuple[Dict[str, An
             "status": str(item.get("status") or "detailed"),
         })
     if not volumes:
-        return _deterministic_volumes(chapters), _deterministic_arcs(chapters), notes + ["architect_volumes_incomplete"]
+        return (_deterministic_volumes(chapters, demo=demo, logline=logline),
+                _deterministic_arcs(chapters, demo=demo, logline=logline),
+                notes + ["architect_volumes_incomplete"])
 
     arcs: List[Dict[str, Any]] = []
     for index, item in enumerate(raw.get("arcs") or []):
@@ -757,8 +768,9 @@ def run_stage(store: ProjectStore, stage: str, *, chapters: int = 3,
             return {"stage": stage, "reused": True, "source": source}
         seed = store.outline_seed() or _deterministic_seed(seed_text, genre, demo=demo)
         premise = store.outline_premise() or _deterministic_premise(seed, genre, demo=demo)
-        fallback_volumes = _deterministic_volumes(chapters)
-        fallback_arcs = _deterministic_arcs(chapters)
+        logline = str(seed.get("logline") or "")
+        fallback_volumes = _deterministic_volumes(chapters, demo=demo, logline=logline)
+        fallback_arcs = _deterministic_arcs(chapters, demo=demo, logline=logline)
         data, source, degraded = _call_architect(
             store, router, stage, templates.architect_volumes_prompt(seed, premise),
             {"volumes": fallback_volumes["volumes"], "arcs": fallback_arcs["arcs"]},
@@ -766,7 +778,8 @@ def run_stage(store: ProjectStore, stage: str, *, chapters: int = 3,
         )
         volumes, arcs = fallback_volumes, fallback_arcs
         if source == "llm":
-            volumes, arcs, notes = _normalize_volumes(data or {}, chapters)
+            volumes, arcs, notes = _normalize_volumes(data or {}, chapters, demo=demo,
+                                                      logline=logline)
             degraded.extend(notes)
             if notes and volumes == fallback_volumes:
                 source = "deterministic"
@@ -946,6 +959,7 @@ def create_project(
     provider: str = "mock",
     force: bool = False,
     demo: bool = False,
+    bootstrap: bool = True,
 ) -> Dict[str, Any]:
     """初始化项目：目录、project.json、角色链、文风档案、S1–S6 与设定库。
 
@@ -1005,11 +1019,12 @@ def create_project(
         router = RoleRouter(roles, providers={"mock": MockProvider("mock")})
 
     results = []
-    for stage in STAGES:
-        results.append(
-            run_stage(store, stage, chapters=chapters, words_per_chapter=words_per_chapter,
-                      genre=genre, router=router)
-        )
+    if bootstrap:
+        for stage in STAGES:
+            results.append(
+                run_stage(store, stage, chapters=chapters, words_per_chapter=words_per_chapter,
+                          genre=genre, router=router)
+            )
 
     index_state: Dict[str, Any]
     try:

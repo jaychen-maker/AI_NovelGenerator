@@ -47,6 +47,8 @@ class LLMRequest:
     chapter: int = 0
     max_output: Optional[int] = None
     temperature: Optional[float] = None
+    timeout: Optional[float] = None  # 单次调用超时（秒）；None 时用 binding.timeout
+    no_retry: bool = False  # 只允许一次尝试（审校等旁路调用，超时即降级）
     expect_json: bool = False
     meta: Dict[str, Any] = field(default_factory=dict)
 

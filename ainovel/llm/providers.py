@@ -211,7 +211,8 @@ class OpenAICompatibleProvider(BaseProvider):
         headers = self._headers(binding)
         payload = self._payload(binding, request, stream=False)
 
-        data = _post_json(self.endpoint(binding.base_url), payload, headers, binding.timeout, binding)
+        data = _post_json(self.endpoint(binding.base_url), payload, headers,
+                          request.timeout or binding.timeout, binding)
         choices = data.get("choices") or []
         if not choices:
             raise NetworkError("响应缺少 choices", provider=binding.provider, model=binding.model)
@@ -257,7 +258,8 @@ class OpenAICompatibleProvider(BaseProvider):
         headers = self._headers(binding)
         payload = self._payload(binding, request, stream=True)
         text, finish_reason, usage, stopped = _stream_post(
-            self.endpoint(binding.base_url), payload, headers, binding.timeout, binding,
+            self.endpoint(binding.base_url), payload, headers,
+            request.timeout or binding.timeout, binding,
             on_chunk, should_stop, ollama=False,
         )
         if not text.strip() and not stopped:
@@ -319,7 +321,7 @@ class OllamaProvider(BaseProvider):
         payload = self._payload(binding, request, stream=False)
 
         data = _post_json(self.endpoint(binding.base_url), payload, {"Content-Type": "application/json"},
-                          binding.timeout, binding)
+                          request.timeout or binding.timeout, binding)
         if data.get("error"):
             raise NetworkError(f"Ollama 错误：{data['error']}", provider=binding.provider, model=binding.model)
         content = (data.get("message") or {}).get("content") or ""
@@ -349,7 +351,7 @@ class OllamaProvider(BaseProvider):
         payload = self._payload(binding, request, stream=True)
         text, finish_reason, usage, stopped = _stream_post(
             self.endpoint(binding.base_url), payload, {"Content-Type": "application/json"},
-            binding.timeout, binding, on_chunk, should_stop, ollama=True,
+            request.timeout or binding.timeout, binding, on_chunk, should_stop, ollama=True,
         )
         if not text.strip() and not stopped:
             raise EmptyResponseError("Ollama 返回空内容", provider=binding.provider, model=binding.model)
