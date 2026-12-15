@@ -2,9 +2,14 @@
 
 [中文文档](./README_zh-CN.md) | English
 
-> **Current version: v0.7.3.** The maintained app is the PySide6 desktop client +
+> **Current version: v0.7.4.** The maintained app is the PySide6 desktop client +
 > `ainovel` engine. See **[README_v0.6.md](./README_v0.6.md)** and
 > **[使用说明.md](./使用说明.md)** for the current install, features, and tests.
+> v0.7.4 fixes two acceptance findings: names extracted from cast descriptions are
+> now shape-checked against a blacklist (「信息 / 未知 / 不详 / 保密 …」and words
+> containing 「的、了、是、没有、任何」are dropped as `name_missing`, never written to
+> the ledger), and volume goals ending with 「，、；：」count as truncated and are
+> repaired or replaced with the fallback sentence (`goal_truncated:minor`).
 > v0.7.3 adapts the outline stages to weak local models: the chapter table is now
 > generated in batches (per volume, `table_chunk_size` chapters per request, retried
 > down to one chapter before failing loudly), cast entries normalize `name / 姓名 /

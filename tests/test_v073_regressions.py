@@ -323,10 +323,3 @@ def test_selftest_steps_unique_and_weak_model_hint(tmp_path):
     assert "阶段·chapter_table" in names
     assert any("1–3 章分批" in warning for warning in result.get("warnings") or [])
     assert result["raw_dir"].endswith(os.path.join("outline", "raw"))
-
-
-def test_version_is_0_7_3():
-    from desktop import __version__ as desktop_version
-
-    assert __version__ == "0.7.3"
-    assert desktop_version == "0.7.3"

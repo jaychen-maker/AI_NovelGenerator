@@ -49,5 +49,5 @@ def test_optional_dependency_size_wording_is_synced():
 def test_version_is_063_everywhere():
     from desktop import __version__ as desktop_version
 
-    assert __version__ == "0.7.3"
-    assert desktop_version == "0.7.3"
+    assert __version__ == "0.7.4"
+    assert desktop_version == "0.7.4"

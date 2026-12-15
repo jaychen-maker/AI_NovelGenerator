@@ -392,7 +392,7 @@ _COMMON_SURNAMES = set(
 )
 _NAME_IN_DESC_RE = re.compile(r"(?:姓名|名字|名称|名叫|叫)\s*[：:是为]?\s*([\u4e00-\u9fa5]{2,4})")
 _DANGLING_TAIL_RE = re.compile(r"[，,、；;\s]*(?:的|事|和|与|或|在|把|被|是|而|但|就|都|对|为|从|向|将|着|地|得)$")
-_CLAUSE_SPLIT_RE = re.compile(r"[，,、；;]")
+_CLAUSE_SPLIT_RE = re.compile(r"[，,、；;：:]")
 
 
 def _raw_dir(store: ProjectStore) -> str:
@@ -528,26 +528,64 @@ def _pick_field(item: Dict[str, Any], fields: Tuple[str, ...]) -> str:
     return ""
 
 
+_NAME_STOPWORDS = frozenset({
+    "信息", "未知", "不详", "无名", "某人", "路人", "名字", "姓名",
+    "保密", "不愿透露", "不详的老", "身份", "不详老人",
+})
+_NAME_BAD_TOKENS = ("的", "了", "是", "没有", "任何")
+
+
+def _valid_extracted_name(name: str) -> bool:
+    """v0.7.4：从描述里抽出的名字必须是 2–4 个汉字，且不能是描述性词串。
+
+    否则会把「没有任何名字信息」抽成「信息」、「不详的老」抽成「不详的老」，
+    往账本里塞造假人物。
+    """
+    value = str(name or "").strip()
+    if not 2 <= len(value) <= 4:
+        return False
+    if not re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", value):
+        return False
+    if value in _NAME_STOPWORDS:
+        return False
+    return not any(token in value for token in _NAME_BAD_TOKENS)
+
+
 def _name_from_description(description: str) -> str:
-    """从 description 里提取人名：先认「姓名：X」，再认「周牧，账务经理」这种开头。"""
+    """从 description 里提取人名：先认「姓名：X」，再认「周牧，账务经理」这种开头。
+
+    抽出来的候选还要过 `_valid_extracted_name`，形态不对就当没抽到（v0.7.4）。
+    """
     text = str(description or "").strip()
     if not text:
         return ""
-    match = _NAME_IN_DESC_RE.search(text)
-    if match:
-        return match.group(1)
+    for match in _NAME_IN_DESC_RE.finditer(text):
+        candidate = match.group(1).strip()
+        if _valid_extracted_name(candidate):
+            return candidate
     head = re.split(r"[，。；：、,;.\s（(“\"]", text, maxsplit=1)[0].strip()
-    if 2 <= len(head) <= 4 and re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", head) \
-            and head[0] in _COMMON_SURNAMES:
+    if head and head[0] in _COMMON_SURNAMES and _valid_extracted_name(head):
         return head
     return ""
+
+
+def _valid_provided_name(name: str) -> bool:
+    """模型直接给的 name 也要过一遍黑名单，避免把「未知」「不详」当人名。"""
+    value = str(name or "").strip()
+    if not 1 <= len(value) <= 12:
+        return False
+    if value in _NAME_STOPWORDS:
+        return False
+    return not any(token in value for token in _NAME_BAD_TOKENS)
 
 
 def _normalize_characters(raw: Any, fallback: List[Dict[str, Any]]
                           ) -> Tuple[List[Dict[str, Any]], List[str], bool]:
     """人物归一（v0.7.3）：字段别名都认、缺 name 从 description 提取、无名字条目丢弃并记录。
 
-    返回 (characters, notes, complete)；complete=False 时调用方用同一模型重试一次。
+    v0.7.4：抽名/给名都要过形态校验，抽不出真名的条目记 name_missing 并丢弃，
+    绝不把「信息」「未知」「不详的老」写进账本。
+    返回 (characters, notes, complete)；人数不足时调用方用同一模型重试一次。
     """
     notes: List[str] = []
     characters: List[Dict[str, Any]] = []
@@ -561,13 +599,16 @@ def _normalize_characters(raw: Any, fallback: List[Dict[str, Any]]
             dropped += 1
             continue
         name = _pick_field(item, _MODEL_NAME_FIELDS)
+        if name and not _valid_provided_name(name):
+            notes.append(f"character[{index}]_name_invalid:{name}")
+            name = ""
         description = _pick_field(item, _MODEL_DESC_FIELDS)
         if not name:
             name = _name_from_description(description)
             if name:
                 notes.append(f"character[{index}]_name_from_description:{name}")
         if not name:
-            notes.append(f"character[{index}]_dropped_no_name")
+            notes.append(f"character[{index}]_name_missing")
             dropped += 1
             continue
         char_id = str(item.get("id") or f"C-{len(characters) + 1:03d}")
@@ -596,7 +637,8 @@ def _normalize_characters(raw: Any, fallback: List[Dict[str, Any]]
         )
         character["source"] = "architect"
         characters.append(character)
-    complete = len(characters) >= 2 and not dropped
+    # v0.7.4：丢弃个别无名条目不再强制整阶段重试，只要还有 ≥2 个真名就采用
+    complete = len(characters) >= 2
     if len(characters) < 2:
         notes.append(f"architect_cast_too_few:{len(characters)}")
     if dropped:
@@ -624,10 +666,12 @@ def _normalize_rules(raw: Any, fallback: List[Dict[str, Any]]) -> Tuple[List[Dic
 
 
 def _looks_truncated(text: str) -> bool:
-    """目标句是否是半句：以「事」「的」「和」等虚词或连接词收尾。"""
+    """目标句是否是半句：以「事」「的」「和」等虚词收尾，或以「，、；：」等分隔符收尾。"""
     value = str(text or "").strip()
     if not value:
         return False
+    if value[-1] in "，,、；;：:":
+        return True
     return bool(_DANGLING_TAIL_RE.search(value))
 
 
@@ -639,7 +683,7 @@ def _repair_truncated_goal(goal: str, fallback: str) -> Tuple[str, bool]:
     clauses = [clause.strip() for clause in _CLAUSE_SPLIT_RE.split(text) if clause.strip()]
     while clauses and (_looks_truncated(clauses[-1]) or len(clauses[-1]) < 4):
         clauses.pop()
-    candidate = "，".join(clauses).strip("，,、；; ")
+    candidate = "，".join(clauses).strip("，,、；;：: ")
     if len(candidate) >= 6:
         return candidate, True
     return fallback, True
@@ -678,10 +722,9 @@ def _normalize_volumes(raw: Dict[str, Any], chapters: int, *, demo: bool = False
         fallback_goal = f"围绕「{title}」推进主线，闭合一条因果线"
         repaired_goal, repaired = _repair_truncated_goal(goal, fallback_goal)
         if repaired:
-            if repaired_goal == fallback_goal:
-                notes.append(f"volume[{index}]_goal_truncated:minor:用兜底目标句")
-            else:
-                notes.append(f"volume[{index}]_goal_repaired:minor")
+            # v0.7.4：以「，、；：」或虚词收尾都算截断，统一记 goal_truncated:minor
+            detail = "已修复" if repaired_goal != fallback_goal else "用兜底目标句"
+            notes.append(f"volume[{index}]_goal_truncated:minor:{detail}")
         volumes.append({
             "id": str(item.get("id") or f"V{index + 1}"),
             "title": title,

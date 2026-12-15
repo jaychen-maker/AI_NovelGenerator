@@ -357,5 +357,5 @@ def _mock_router(provider: MockProvider):
 def test_version_is_071():
     from desktop import __version__ as desktop_version
 
-    assert __version__ == "0.7.3"
-    assert desktop_version == "0.7.3"
+    assert __version__ == "0.7.4"
+    assert desktop_version == "0.7.4"
