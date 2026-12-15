@@ -304,6 +304,12 @@ def _architect_json(meta: Dict[str, Any]) -> str:
                       "chapter_range": [1, max(chapters, 12)], "status": "detailed"}],
         }
     elif stage == "chapter_table":
+        # v0.7.3：章表分批请求时只回本批区间，和真实模型的分批行为保持一致
+        try:
+            start = max(1, int(meta.get("chapter_start") or 1))
+            count = max(1, int(meta.get("chapter_count") or chapters))
+        except (TypeError, ValueError):
+            start, count = 1, chapters
         payload = {"chapters": [
             {
                 "chapter": index,
@@ -317,7 +323,7 @@ def _architect_json(meta: Dict[str, Any]) -> str:
                 "story_time": f"第{index}日 黄昏",
                 "word_target": words,
             }
-            for index in range(1, chapters + 1)
+            for index in range(start, min(chapters, start + count - 1) + 1)
         ]}
     else:
         payload = {"ok": True, "stage": stage}

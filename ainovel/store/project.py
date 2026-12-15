@@ -45,6 +45,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "max_revision_rounds": 2,
     "engine_mode": "v2",
     "segment_mode": False,
+    # v0.7.3：章表按批生成，每批最多这么多章（弱模型可调到 1）
+    "table_chunk_size": 3,
     "retrieval": DEFAULT_RETRIEVAL,
     "style_max_ai_score": 35,
 }

@@ -117,7 +117,8 @@ def test_short_chapter_table_raises_without_demo(tmp_path):
 
     with pytest.raises(ProjectError) as info:
         stages.run_stage(store, "chapter_table", force=True, router=router, chapters=3)
-    assert "章表只生成 1 章，需要 3 章" in str(info.value)
+    # v0.7.3：整批两次不完整 → 缩到单章；模型永远只给第 1 章，所以第 2 章程失败
+    assert "章生成失败" in str(info.value)
 
     polluted = []
     for base, _dirs, files in os.walk(project):
@@ -356,5 +357,5 @@ def _mock_router(provider: MockProvider):
 def test_version_is_071():
     from desktop import __version__ as desktop_version
 
-    assert __version__ == "0.7.2"
-    assert desktop_version == "0.7.2"
+    assert __version__ == "0.7.3"
+    assert desktop_version == "0.7.3"

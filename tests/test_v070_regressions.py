@@ -78,13 +78,23 @@ class _Handler(BaseHTTPRequestHandler):
                 "arcs": [{"id": "A1", "volume_id": "V1", "goal": "从旧账查到第一层真相",
                           "chapter_range": [1, 3], "status": "detailed"}],
             }, ensure_ascii=False)
-        if "把首弧拆成" in user:
-            count = int(re.search(r"拆成 (\d+) 章", user).group(1)) if re.search(r"拆成 (\d+) 章", user) else 3
-            chapters = [{"chapter": index, "title": f"第{index}章", "goal": f"周牧推进第{index}步",
+        if "写章表" in user:
+            # v0.7.3：章表分批，只返回本次请求的区间
+            span = re.search(r"第 (\d+)–(\d+) 章", user)
+            single = re.search(r"只写第 (\d+) 章", user)
+            if span and "写章表第" in user:
+                start, end = int(span.group(1)), int(span.group(2))
+            elif single:
+                start = end = int(single.group(1))
+            else:
+                match = re.search(r"拆成 (\d+) 章", user)
+                start, end = 1, (int(match.group(1)) if match else 3)
+            chapters = [{"chapter": index, "title": f"第{index}章",
+                         "goal": f"周牧推进第{index}步",
                          "conflict": "周牧与陈叔互相试探", "turn": "旧账里出现新的签名",
                          "hook": "周牧在账册背面发现一行字", "characters_involved": ["周牧", "陈叔"],
                          "location": "华联大厦", "story_time": f"第{index}日 黄昏",
-                         "word_target": 400} for index in range(1, count + 1)]
+                         "word_target": 400} for index in range(start, end + 1)]
             return json.dumps({"chapters": chapters}, ensure_ascii=False)
         if "把用户输入扩写成故事种子" in user:
             return json.dumps({"logline": "周牧在华联大厦接手旧账，发现一笔对不上的款子。",
@@ -518,5 +528,5 @@ def test_version_is_v070():
     import ainovel
     import desktop
 
-    assert ainovel.__version__ == "0.7.2"
-    assert desktop.__version__ == "0.7.2"
+    assert ainovel.__version__ == "0.7.3"
+    assert desktop.__version__ == "0.7.3"

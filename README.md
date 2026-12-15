@@ -2,10 +2,17 @@
 
 [中文文档](./README_zh-CN.md) | English
 
-> **Current version: v0.7.2.** The maintained app is the PySide6 desktop client +
+> **Current version: v0.7.3.** The maintained app is the PySide6 desktop client +
 > `ainovel` engine. See **[README_v0.6.md](./README_v0.6.md)** and
 > **[使用说明.md](./使用说明.md)** for the current install, features, and tests.
-> v0.7.2 closes the paths a real 3B rerun exposed: stage failure aborts before any
+> v0.7.3 adapts the outline stages to weak local models: the chapter table is now
+> generated in batches (per volume, `table_chunk_size` chapters per request, retried
+> down to one chapter before failing loudly), cast entries normalize `name / 姓名 /
+> 角色名 / 人物名` and extract names from descriptions, every architect call writes
+> its prompt and raw reply to `outline/raw/<stage>_attempt<N>.json`, volume titles
+> and truncated goals get repaired instead of failing the stage, and self-test steps
+> keep a single final status per stage.
+> v0.7.2 closed the paths a real 3B rerun exposed: stage failure aborts before any
 > chapter is written, placeholder casts refuse to start writing, demo copy is gone
 > from volume fallbacks, reviewer majors never veto a commit, prose is sanitized
 > (C-xxx ids, truncated sentences, placeholder names), near-duplicate paragraphs are

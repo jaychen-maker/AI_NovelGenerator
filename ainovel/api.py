@@ -204,8 +204,12 @@ def run_stage(project_dir: str, stage: str, *, chapters: int = 3, words_per_chap
               genre: str = "悬疑", force: bool = False,
               provider: Optional[str] = None, use_llm: bool = True,
               roles: Optional[Dict[str, Any]] = None,
-              demo: Optional[bool] = None) -> Dict[str, Any]:
-    """单阶段重跑。use_llm=False 时只走确定性模板（离线/无密钥）。"""
+              demo: Optional[bool] = None,
+              table_chunk_size: int = 0) -> Dict[str, Any]:
+    """单阶段重跑。use_llm=False 时只走确定性模板（离线/无密钥）。
+
+    table_chunk_size>0 时覆盖章表单批章数（v0.7.3 分批生成）。
+    """
     store = ProjectStore(project_dir)
     if not store.exists():
         raise ProjectError(f"项目不存在：{store.root}")
@@ -218,7 +222,8 @@ def run_stage(project_dir: str, stage: str, *, chapters: int = 3, words_per_chap
         router, _lock = build_router(store, provider=effective, journal=journal,
                                      roles_config=roles)
     return _run_stage(store, stage, chapters=chapters, words_per_chapter=words_per_chapter,
-                      genre=genre, force=force, router=router, demo=demo)
+                      genre=genre, force=force, router=router, demo=demo,
+                      table_chunk_size=table_chunk_size)
 
 
 def build_context(project_dir: str, chapter: int, *, budget: Optional[int] = None,

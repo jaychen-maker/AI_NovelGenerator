@@ -81,7 +81,7 @@ class _ShortTableHandler(BaseHTTPRequestHandler):
                                     "chapter_range": [1, 12], "status": "detailed"}],
                        "arcs": [{"id": "A1", "volume_id": "V1", "goal": "查到第一层真相",
                                  "chapter_range": [1, 3], "status": "detailed"}]}
-        elif "把首弧拆成" in user:
+        elif "写章表" in user:
             content = {"chapters": [{"chapter": 1, "title": "唯一章", "goal": "周牧查账",
                                      "conflict": "陈叔试探", "turn": "账册少一页",
                                      "hook": "背面有字", "characters_involved": ["周牧"],
@@ -126,7 +126,7 @@ def test_selftest_aborts_when_chapter_table_short(short_table_server, tmp_path):
     assert result["ok"] is False
     assert result["failure"]["category"] == "pipeline"
     assert "chapter_table" in result["failure"]["message"]
-    assert "章表只生成 1 章，需要 3 章" in result["failure"]["message"]
+    assert "章生成失败" in result["failure"]["message"]
     chapters_dir = project / "chapters"
     assert not chapters_dir.exists() or not list(chapters_dir.glob("*.md"))
     for path in project.rglob("*.md"):
@@ -353,5 +353,5 @@ def test_placeholder_cast_refuses_real_writer(project_dir):
 def test_version_is_072():
     from desktop import __version__ as desktop_version
 
-    assert __version__ == "0.7.2"
-    assert desktop_version == "0.7.2"
+    assert __version__ == "0.7.3"
+    assert desktop_version == "0.7.3"

@@ -154,7 +154,9 @@ def failure_hint(category: str) -> str:
     if category == "format":
         return "模型能连上但输出不是约定 JSON：换更会写 JSON 的模型，或降低 temperature"
     if category == "pipeline":
-        return "模型与格式都正常，问题在生成/审校/账本环节：看「降级记录」与项目目录里的 drafts/audit"
+        return ("模型与格式都正常，问题在生成/审校/账本环节：先看项目目录 "
+                "outline/raw/<阶段>_attempt*.json（原始 prompt 与模型返回），"
+                "再看 drafts/audit 与「降级记录」")
     return ""
 
 
@@ -292,8 +294,15 @@ def chapter_metrics(project_dir: str, chapter: int, *, profile: Dict[str, Any],
 
 def _step(steps: List[Dict[str, Any]], name: str, ok: bool, *, elapsed_ms: int = 0,
           source: str = "", detail: Any = "") -> None:
-    steps.append({"name": name, "ok": bool(ok), "elapsed_ms": int(elapsed_ms),
-                  "source": source, "detail": detail})
+    """记录一个步骤。v0.7.3：同名步骤只保留一条最终状态，不再先 True 后 False 重复。"""
+    entry = {"name": name, "ok": bool(ok), "elapsed_ms": int(elapsed_ms),
+             "source": source, "detail": detail}
+    for index, existing in enumerate(steps):
+        if existing.get("name") == name:
+            entry["attempts"] = int(existing.get("attempts") or 1) + 1
+            steps[index] = entry
+            return
+    steps.append(entry)
 
 
 def _read_seed(seed_text: Optional[str], seed_file: str) -> str:
@@ -361,8 +370,9 @@ def run_selftest(
     size = model_size_billions(model)
     if size and size < 7:
         result["warnings"].append(
-            f"模型参数量约 {size:g}B（<7B），长篇质量可能不足；仅提示，不阻断自检")
-        emit(f"提示：{size:g}B 模型长篇质量可能不足（继续）")
+            f"模型参数量约 {size:g}B（<7B）：章表将按 1–3 章分批生成，耗时会更长；"
+            "长篇质量可能不足，仅提示，不阻断自检")
+        emit(f"提示：{size:g}B 模型章表将按 1–3 章分批，耗时会更长（继续）")
 
     # 1) 连接预检：连不上就不必跑整条流水线
     emit("检查连接…")
@@ -440,11 +450,17 @@ def run_selftest(
         return result
 
     # 4) 种子 → 设定 → 章表（真实 architect 角色）
+    raw_dir = os.path.join(project_dir, "outline", "raw")
+    result["raw_dir"] = raw_dir
     failed_stage = ""
     failed_detail = ""
     for stage in STAGES:
         emit(f"生成阶段 {stage}…")
         step_started = time.monotonic()
+        outcome: Dict[str, Any] = {}
+        ok = False
+        detail: Any = ""
+        stage_failed_detail = ""
         try:
             outcome = api.run_stage(project_dir, stage, chapters=chapters,
                                     words_per_chapter=words_per_chapter, force=True,
@@ -452,25 +468,23 @@ def run_selftest(
             ok = True
             detail = outcome
         except Exception as error:
-            ok, detail = False, f"{type(error).__name__}: {error}"
-            outcome = {}
+            detail = f"{type(error).__name__}: {error}"
         degraded = list((outcome or {}).get("degraded") or [])
         for item in degraded:
             result["degraded"].append(f"{stage}：{item}")
-        _step(result["steps"], f"阶段·{stage}", ok,
-              elapsed_ms=int((time.monotonic() - step_started) * 1000),
-              source=str((outcome or {}).get("source") or ""),
-              detail="；".join(degraded) if degraded else "")
         if ok and kind != "mock" and str((outcome or {}).get("source") or "") != "llm":
             # 真实 provider 下阶段降级（如人物/章表退回模板）视为失败，不带着占位继续写
             ok = False
-            failed_detail = (f"阶段降级为 {outcome.get('source')}："
-                             + ("；".join(degraded)[:200] or "模型输出不完整"))
-            _step(result["steps"], f"阶段·{stage}", False,
-                  elapsed_ms=int((time.monotonic() - step_started) * 1000),
-                  source=str(outcome.get("source") or ""), detail=failed_detail)
+            stage_failed_detail = (f"阶段降级为 {outcome.get('source')}："
+                                   + ("；".join(degraded)[:200] or "模型输出不完整"))
+        # 同一阶段只记一条最终状态（v0.7.3）
+        _step(result["steps"], f"阶段·{stage}", ok,
+              elapsed_ms=int((time.monotonic() - step_started) * 1000),
+              source=str((outcome or {}).get("source") or ""),
+              detail=(stage_failed_detail
+                      or ("；".join(degraded) if degraded else detail)))
         if not ok:
-            failed_stage, failed_detail = stage, str(failed_detail or detail)
+            failed_stage, failed_detail = stage, str(stage_failed_detail or detail)
             break
 
     if failed_stage:
@@ -479,7 +493,9 @@ def run_selftest(
         result["failure"] = {"category": "pipeline", "message": message,
                              "hint": failure_hint("pipeline")}
         result["degraded"].append(f"stage_failed:{failed_stage}：{failed_detail[:200]}")
-        emit(f"阶段 {failed_stage} 失败，终止自检（未写任何章节）")
+        # v0.7.3：失败报告指向原始 prompt/返回目录，而不是空的 drafts/audit
+        result["degraded"].append(f"raw_dir:{raw_dir}")
+        emit(f"阶段 {failed_stage} 失败，终止自检（未写任何章节）；原始输出见 {raw_dir}")
         result["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
         result["sections"] = _sections(result, message)
@@ -672,10 +688,14 @@ def build_report_html(result: Dict[str, Any]) -> str:
     verdict_text = "通过" if result.get("ok") else f"未通过 · {CATEGORY_LABELS.get(category, category)}"
     failure_block = ""
     if not result.get("ok"):
+        raw_dir = str(result.get("raw_dir") or "")
+        raw_line = (f"<p>原始 prompt 与模型返回：<code>{_esc(raw_dir)}</code></p>"
+                    if raw_dir else "")
         failure_block = (
             f"<div class=\"box bad\"><b>失败定位：{_esc(CATEGORY_LABELS.get(category, category))}</b>"
             f"<p>{_esc(failure.get('message') or '')}</p>"
-            f"<p class=\"muted\">排查建议：{_esc(failure.get('hint') or '')}</p></div>"
+            f"<p class=\"muted\">排查建议：{_esc(failure.get('hint') or '')}</p>"
+            f"{raw_line}</div>"
         )
 
     connection_text = "跳过（Mock 演示）" if connection.get("skipped") else (

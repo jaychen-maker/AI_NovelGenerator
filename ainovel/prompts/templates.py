@@ -182,6 +182,21 @@ def architect_cast_prompt(seed_json: Dict[str, Any], premise: Dict[str, Any], ch
     )
 
 
+def architect_cast_prompt_simple(seed_json: Dict[str, Any], premise: Dict[str, Any],
+                                 chapters: int) -> str:
+    """v0.7.3 简化版：小模型首次输出不完整时的重试提示，只保留最少字段。"""
+    logline = str((seed_json or {}).get("logline") or "")
+    premise_text = str((premise or {}).get("premise") or "")[:200]
+    return (
+        "只输出 JSON，不要任何解释。设计 2 个核心人物（主角与对手）。"
+        "每个对象必须有 name（真实姓名，2–4 个汉字），不要省略。\n"
+        f"故事：{logline}\n梗概：{premise_text}\n共 {chapters} 章。\n"
+        "输出：{\"characters\":[{\"id\":\"C-001\",\"name\":\"\",\"role\":\"protagonist\","
+        "\"status\":\"alive\",\"description\":\"\"},{\"id\":\"C-002\",\"name\":\"\","
+        "\"role\":\"rival\",\"status\":\"alive\",\"description\":\"\"}]}"
+    )
+
+
 def architect_world_prompt(seed_json: Dict[str, Any], premise: Dict[str, Any]) -> str:
     return (
         "设计世界观硬规则与主要地点（雪花法第 3 层）。规则必须可被正文违反与检查。\n"
@@ -192,13 +207,40 @@ def architect_world_prompt(seed_json: Dict[str, Any], premise: Dict[str, Any]) -
     )
 
 
-def architect_volumes_prompt(seed_json: Dict[str, Any], premise: Dict[str, Any]) -> str:    return (
+def architect_world_prompt_simple(seed_json: Dict[str, Any],
+                                  premise: Dict[str, Any]) -> str:
+    """v0.7.3 简化版：世界观重试提示，只要两条硬规则与一个地点。"""
+    logline = str((seed_json or {}).get("logline") or "")
+    return (
+        "只输出 JSON，不要解释。写 2 条能被正文违反的世界观硬规则，1 个主要地点。\n"
+        f"故事：{logline}\n"
+        "输出：{\"rules\":[{\"id\":\"W-R001\",\"statement\":\"\",\"type\":\"时间\"}],"
+        "\"geography\":[{\"id\":\"W-G001\",\"name\":\"\",\"description\":\"\"}]}"
+    )
+
+
+def architect_volumes_prompt(seed_json: Dict[str, Any], premise: Dict[str, Any]) -> str:
+    return (
         "按梗概设计前两卷与首弧（雪花法第 3 层）。\n"
         f"种子：{json.dumps(seed_json, ensure_ascii=False)}\n"
         f"梗概：{json.dumps(premise, ensure_ascii=False)}\n"
         "输出 JSON：{\"volumes\":[{\"id\":\"V1\",\"title\":\"\",\"goal\":\"\",\"chapter_range\":[1,50],"
         "\"status\":\"detailed\"}],\"arcs\":[{\"id\":\"A1\",\"volume_id\":\"V1\",\"goal\":\"\","
         "\"chapter_range\":[1,12],\"status\":\"detailed\"}]}"
+    )
+
+
+def architect_volumes_prompt_simple(seed_json: Dict[str, Any],
+                                    premise: Dict[str, Any]) -> str:
+    """v0.7.3 简化版：分卷重试提示，明确 title 与 goal 都不能为空、不能截断。"""
+    logline = str((seed_json or {}).get("logline") or "")
+    return (
+        "只输出 JSON，不要解释。写 1 卷 + 1 条弧，title 与 goal 都必须是完整句子。\n"
+        f"故事：{logline}\n"
+        "输出：{\"volumes\":[{\"id\":\"V1\",\"title\":\"第一卷 …\",\"goal\":\"…\","
+        "\"chapter_range\":[1,12],\"status\":\"detailed\"}],"
+        "\"arcs\":[{\"id\":\"A1\",\"volume_id\":\"V1\",\"goal\":\"…\","
+        "\"chapter_range\":[1,3],\"status\":\"detailed\"}]}"
     )
 
 
@@ -211,4 +253,73 @@ def architect_chapters_prompt(seed_json: Dict[str, Any], volumes: Dict[str, Any]
         "输出 JSON：{\"chapters\":[{\"chapter\":1,\"title\":\"\",\"goal\":\"\",\"conflict\":\"\","
         "\"turn\":\"\",\"hook\":\"\",\"characters_involved\":[\"\"],\"location\":\"\","
         "\"story_time\":\"\",\"word_target\":3000}]}"
+    )
+
+
+def _previous_hint(previous: Optional[Dict[str, Any]]) -> str:
+    """上一批最后一章的目标与钩子，用于保持分批之间的连贯（v0.7.3）。"""
+    if not isinstance(previous, dict) or not previous:
+        return ""
+    return (
+        f"上一章（第 {previous.get('chapter')} 章）目标：{previous.get('goal') or ''}；"
+        f"钩子：{previous.get('hook') or ''}。本批第一章要接住这个钩子。\n"
+    )
+
+
+def architect_chapters_range_prompt(seed_json: Dict[str, Any], volumes: Dict[str, Any], *,
+                                    start: int, end: int, total: int,
+                                    previous: Optional[Dict[str, Any]] = None,
+                                    simple: bool = False) -> str:
+    """v0.7.3 分批章表：一次只要求 [start, end] 区间，小模型也能给全。
+
+    simple=True 是同一批的简化重试提示，强调条数与章号，去掉多余上下文。
+    """
+    count = end - start + 1
+    hint = _previous_hint(previous)
+    if simple:
+        return (
+            f"只输出 JSON，不要解释。写章表：第 {start} 章到第 {end} 章，共 {count} 章。\n"
+            f"{hint}"
+            f"chapter 字段必须依次是 {', '.join(str(i) for i in range(start, end + 1))}。\n"
+            "输出：{\"chapters\":[{\"chapter\":" + str(start) + ",\"title\":\"\",\"goal\":\"\","
+            "\"conflict\":\"\",\"turn\":\"\",\"hook\":\"\",\"characters_involved\":[\"\"],"
+            "\"location\":\"\",\"story_time\":\"\",\"word_target\":1200}]}"
+        )
+    return (
+        f"写章表第 {start}–{end} 章（全书共 {total} 章，本次只输出这 {count} 章，"
+        f"不要输出其它章）。每章必须有 goal / conflict / turn / hook。\n"
+        f"{hint}"
+        f"种子：{json.dumps(seed_json, ensure_ascii=False)}\n"
+        f"卷弧：{json.dumps(volumes, ensure_ascii=False)}\n"
+        f"只输出 {count} 条，chapter 依次为 "
+        f"{', '.join(str(i) for i in range(start, end + 1))}。\n"
+        "输出 JSON：{\"chapters\":[{\"chapter\":" + str(start) + ",\"title\":\"\",\"goal\":\"\","
+        "\"conflict\":\"\",\"turn\":\"\",\"hook\":\"\",\"characters_involved\":[\"\"],"
+        "\"location\":\"\",\"story_time\":\"\",\"word_target\":1200}]}"
+    )
+
+
+def architect_chapter_single_prompt(seed_json: Dict[str, Any], volumes: Dict[str, Any], *,
+                                    chapter: int, total: int,
+                                    previous: Optional[Dict[str, Any]] = None,
+                                    simple: bool = False) -> str:
+    """v0.7.3 单章兜底：分批不足时缩到 1 章，逐个凑齐。"""
+    hint = _previous_hint(previous)
+    if simple:
+        return (
+            f"只输出 JSON，不要解释。写章表：只写第 {chapter} 章这一章。\n"
+            f"{hint}"
+            "输出：{\"chapters\":[{\"chapter\":" + str(chapter) + ",\"title\":\"\",\"goal\":\"\","
+            "\"conflict\":\"\",\"turn\":\"\",\"hook\":\"\",\"characters_involved\":[\"\"],"
+            "\"location\":\"\",\"story_time\":\"\",\"word_target\":1200}]}"
+        )
+    return (
+        f"写章表：只写第 {chapter} 章这一章（全书共 {total} 章），不求其它章。\n"
+        f"{hint}"
+        f"种子：{json.dumps(seed_json, ensure_ascii=False)}\n"
+        f"卷弧：{json.dumps(volumes, ensure_ascii=False)}\n"
+        f"输出的 chapters 只含 1 条，chapter 必须是 {chapter}。\n"
+        "输出 JSON：{\"chapters\":[{\"chapter\":" + str(chapter) + ",\"title\":\"\",\"goal\":\"\","
+        "\"conflict\":\"\",\"turn\":\"\",\"hook\":\"\",\"characters_involved\":[\"\"],"
+        "\"location\":\"\",\"story_time\":\"\",\"word_target\":1200}]}"
     )
