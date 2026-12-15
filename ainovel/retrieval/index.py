@@ -382,78 +382,91 @@ def rebuild(store: ProjectStore, *, reason: str = "manual",
         return {"ok": False, "backend": backend_name, "reason": embed_reason,
                 "rebuilt_reason": reason, "keyword": keyword}
 
-    backend.reset()
     chunking = cfg.get("chunking") or {}
-    chapters = 0
-    chapters_dir = store.paths.chapters_dir
-    if os.path.isdir(chapters_dir):
-        for name in sorted(os.listdir(chapters_dir)):
-            match = re.match(r"^(\d{4})\.md$", name)
-            if not match:
-                continue
-            chapter = int(match.group(1))
-            with open(os.path.join(chapters_dir, name), "r", encoding="utf-8") as f:
-                text = f.read()
-            plan = store.chapter_plans().get(chapter) or {}
-            rows = _chapter_rows(chapter, text, {
-                "cast": plan.get("characters_involved") or [],
-                "scene": plan.get("location"),
-                "title": plan.get("title"),
-            }, chunking)
-            if not rows:
-                continue
-            vectors = embedder.embed_documents([row["text"] for row in rows])
-            for row, vector in zip(rows, vectors):
+    try:
+        backend.reset()
+        chapters = 0
+        chapters_dir = store.paths.chapters_dir
+        if os.path.isdir(chapters_dir):
+            for name in sorted(os.listdir(chapters_dir)):
+                match = re.match(r"^(\d{4})\.md$", name)
+                if not match:
+                    continue
+                chapter = int(match.group(1))
+                with open(os.path.join(chapters_dir, name), "r", encoding="utf-8") as f:
+                    text = f.read()
+                plan = store.chapter_plans().get(chapter) or {}
+                rows = _chapter_rows(chapter, text, {
+                    "cast": plan.get("characters_involved") or [],
+                    "scene": plan.get("location"),
+                    "title": plan.get("title"),
+                }, chunking)
+                if not rows:
+                    continue
+                vectors = embedder.embed_documents([row["text"] for row in rows])
+                for row, vector in zip(rows, vectors):
+                    row["vector"] = vector
+                backend.upsert("chapters", rows)
+                chapters += 1
+
+        settings_rows = _settings_rows(store, chunking)
+        if settings_rows:
+            vectors = embedder.embed_documents([row["text"] for row in settings_rows])
+            for row, vector in zip(settings_rows, vectors):
                 row["vector"] = vector
-            backend.upsert("chapters", rows)
-            chapters += 1
+            backend.upsert("settings", settings_rows)
 
-    settings_rows = _settings_rows(store, chunking)
-    if settings_rows:
-        vectors = embedder.embed_documents([row["text"] for row in settings_rows])
-        for row, vector in zip(settings_rows, vectors):
-            row["vector"] = vector
-        backend.upsert("settings", settings_rows)
+        knowledge_rows = _knowledge_rows(store, chunking)
+        if knowledge_rows:
+            vectors = embedder.embed_documents([row["text"] for row in knowledge_rows])
+            for row, vector in zip(knowledge_rows, vectors):
+                row["vector"] = vector
+            backend.upsert("knowledge", knowledge_rows)
 
-    knowledge_rows = _knowledge_rows(store, chunking)
-    if knowledge_rows:
-        vectors = embedder.embed_documents([row["text"] for row in knowledge_rows])
-        for row, vector in zip(knowledge_rows, vectors):
-            row["vector"] = vector
-        backend.upsert("knowledge", knowledge_rows)
-
-    counts = _backend_counts(backend)
-    signature = expected_signature(store, backend_name, info, cfg)
-    meta = _write_meta(store, {
-        "schema": INDEX_SCHEMA,
-        "signature": signature,
-        "vector": {
+        counts = _backend_counts(backend)
+        signature = expected_signature(store, backend_name, info, cfg)
+        meta = _write_meta(store, {
+            "schema": INDEX_SCHEMA,
+            "signature": signature,
+            "vector": {
+                "backend": backend_name,
+                "available": True,
+                "embedding": info,
+                "chunking": chunking,
+                "collections": counts,
+                "rebuild_reason": reason,
+                "updated_at": now_iso(),
+            },
+            "signature_meta": {
+                "backend": backend_name,
+                "embedding": {k: info.get(k) for k in ("provider", "model", "dim", "normalize")},
+                "chunking": chunking,
+            },
+            "vector_chapters": counts.get("chapters", 0),
+        })
+        return {
+            "ok": True,
             "backend": backend_name,
-            "available": True,
-            "embedding": info,
-            "chunking": chunking,
+            "signature": signature,
+            "rebuilt_reason": reason,
+            "rebuilt_chapters": chapters,
             "collections": counts,
-            "rebuild_reason": reason,
-            "updated_at": now_iso(),
-        },
-        "signature_meta": {
-            "backend": backend_name,
-            "embedding": {k: info.get(k) for k in ("provider", "model", "dim", "normalize")},
-            "chunking": chunking,
-        },
-        "vector_chapters": counts.get("chapters", 0),
-    })
-    return {
-        "ok": True,
-        "backend": backend_name,
-        "signature": signature,
-        "rebuilt_reason": reason,
-        "rebuilt_chapters": chapters,
-        "collections": counts,
-        "embedding": info,
-        "keyword": keyword,
-        "meta": meta,
-    }
+            "embedding": info,
+            "keyword": keyword,
+            "meta": meta,
+        }
+    except Exception as error:
+        # 服务在构建后掉线、写死 dim 与真实向量不一致等：只降级，绝不冒泡中断写作
+        failure = f"rebuild_failed：{type(error).__name__}: {error}"
+        _write_meta(store, {
+            "schema": INDEX_SCHEMA,
+            "signature": None,
+            "vector": {"backend": backend_name, "available": False, "reason": failure,
+                       "embedding": cfg.get("embedding"), "chunking": chunking,
+                       "updated_at": now_iso(), "rebuild_reason": reason},
+        })
+        return {"ok": False, "backend": backend_name, "reason": failure,
+                "rebuilt_reason": reason, "keyword": keyword}
 
 
 def ensure_index(store: ProjectStore, *, force: bool = False,

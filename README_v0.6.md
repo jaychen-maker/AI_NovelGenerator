@@ -1,8 +1,9 @@
-# ainovel v0.6.2 —— 版本历史 / 可编辑写作台 / LLM 评审 / 真实流式
+# ainovel v0.6.3 —— 版本历史 / 可编辑写作台 / LLM 评审 / 真实流式
 
 v0.6 补齐 v0.5 留下的四块核心能力，让「写—改—对比—恢复」成为完整闭环；
 v0.6.1 修数据安全、流式终态、依赖体积与文档；
-v0.6.2 修嵌入依赖回归与账本损坏未阻断提交。
+v0.6.2 修嵌入依赖回归与账本损坏未阻断提交；
+v0.6.3 修检索重建失败中断与可选依赖体积口径。
 
 - 左侧导航 9 项全部可用：首页、向导、设定库、章表、写作台、前情回顾、体检中心、
   **版本历史（v0.6 新增）**、设置；
@@ -21,6 +22,16 @@ v0.6.2 修嵌入依赖回归与账本损坏未阻断提交。
   评审合并与降级、流式停止保留、SSE / JSONL 解析；
 - 启动仍是 `python -m desktop`；旧 CustomTkinter 界面、`config.json`、`app.log`、
   `vectorstore/` 与用户输出目录都没有改动。
+
+---
+
+## v0.6.3 修复（终验）
+
+- **检索重建失败只降级**：`rebuild()` 捕获嵌入异常（写死 `dim` 与真实向量不一致、
+  服务在构建后掉线等），写入 `reason` 并返回 `ok:False`，检索回退关键词；
+  章节继续写作，`degraded` 带 `retrieval_index_degraded：…`，不再中断整章；
+- **可选依赖体积口径**：chromadb 下载约 200 MB，安装后额外约 500 MB，
+  实测虚拟环境约 1.2 GB（核心仍约 706 MB）。
 
 ---
 
@@ -50,7 +61,8 @@ v0.6.2 修嵌入依赖回归与账本损坏未阻断提交。
   时拒绝覆盖，并先备份到 `story_bible/backup/<时间戳>/`；每次成功保存还会更新
   `story_bible/backup/last-good/`，损坏后可用 `restore_last_good()` 或手动复制恢复；
 - **依赖拆分**：`requirements.txt` 只留核心（PySide6 + requests，实测安装后约 706 MB）；
-  `requirements-optional.txt` 放 chromadb（约 200 MB，按需）；
+  `requirements-optional.txt` 放 chromadb（下载约 200 MB，安装后额外约 500 MB，
+  实测虚拟环境约 1.2 GB，按需）；
   `requirements-dev.txt` 供测试；不再安装项目从未 import 的 torch / CUDA（约 5.8 GB）；
 - **检索降级进界面**：检索降级原因写入 `ChapterResult.degraded`，章表状态栏直接显示，
   不必再去翻 `drafts/NNNN.context.json`；

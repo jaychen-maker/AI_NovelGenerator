@@ -59,7 +59,7 @@ if ! python -m pip install -r requirements.txt; then
 fi
 
 if [ -f "requirements-optional.txt" ]; then
-  echo "可选：语义检索需要 chromadb（约 200 MB），按需安装："
+  echo "可选：语义检索需要 chromadb（下载约 200 MB，安装后额外约 500 MB，虚拟环境总计约 1.2 GB），按需安装："
   echo "  python -m pip install -r requirements-optional.txt"
   echo "不装也能写作，检索会自动降级并在界面提示原因。"
 fi

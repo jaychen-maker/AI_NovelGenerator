@@ -2,7 +2,7 @@
 
 [中文文档](./README_zh-CN.md) | English
 
-> **Current version: v0.6.2.** The maintained app is the PySide6 desktop client +
+> **Current version: v0.6.3.** The maintained app is the PySide6 desktop client +
 > `ainovel` engine. See **[README_v0.6.md](./README_v0.6.md)** and
 > **[使用说明.md](./使用说明.md)** for the current install, features, and tests.
 > `main.py` / `ui/` (CustomTkinter) below is historical code: it is not installed

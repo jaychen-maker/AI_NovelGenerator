@@ -237,6 +237,11 @@ class ChapterRunner:
         if self._retrieval_ready is None:
             # 签名不一致会触发显式重建；失败只降级，不阻断写作
             self._retrieval_ready = ensure_retrieval_index(self.store, cfg_override=self.retrieval)
+            if not (self._retrieval_ready or {}).get("ok"):
+                degraded.append(
+                    "retrieval_index_degraded："
+                    + str((self._retrieval_ready or {}).get("reason") or "索引不可用")
+                )
         retrieved = retrieval_search(self.store, build_query(plan_row, projection), chapter=chapter,
                                      cfg_override=self.retrieval)
         # 检索降级原因同步进 ChapterResult，界面可直接展示，不必去翻 context.json
