@@ -62,6 +62,14 @@ class ProjectError(AinovelError):
     """项目目录/结构不合法。"""
 
 
+class BibleDegradedError(ProjectError):
+    """设定库损坏或将被空结构覆盖：拒绝写入，并留下 story_bible/backup 备份。"""
+
+    def __init__(self, message: str, *, paths: Optional[Any] = None,
+                 backup_dir: str = "", **extra: Any) -> None:
+        super().__init__(message, paths=list(paths or []), backup_dir=backup_dir, **extra)
+
+
 class ConfigError(AinovelError):
     """配置缺失或非法（roles.json、style_profile.json 等）。"""
 

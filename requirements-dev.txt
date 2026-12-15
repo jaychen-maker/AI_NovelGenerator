@@ -1,0 +1,4 @@
+# 开发与测试依赖：包含核心与可选运行时，保证全量测试可跑。
+-r requirements.txt
+-r requirements-optional.txt
+pytest>=8.0

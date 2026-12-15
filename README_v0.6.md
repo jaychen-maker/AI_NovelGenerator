@@ -1,6 +1,7 @@
-# ainovel v0.6 —— 版本历史 / 可编辑写作台 / LLM 评审 / 真实流式
+# ainovel v0.6.1 —— 版本历史 / 可编辑写作台 / LLM 评审 / 真实流式
 
-v0.6 补齐 v0.5 留下的四块核心能力，让「写—改—对比—恢复」成为完整闭环。
+v0.6 补齐 v0.5 留下的四块核心能力，让「写—改—对比—恢复」成为完整闭环；
+v0.6.1 是验收修复版，不新增功能，只修数据安全、流式终态、依赖体积与文档。
 
 - 左侧导航 9 项全部可用：首页、向导、设定库、章表、写作台、前情回顾、体检中心、
   **版本历史（v0.6 新增）**、设置；
@@ -19,6 +20,27 @@ v0.6 补齐 v0.5 留下的四块核心能力，让「写—改—对比—恢复
   评审合并与降级、流式停止保留、SSE / JSONL 解析；
 - 启动仍是 `python -m desktop`；旧 CustomTkinter 界面、`config.json`、`app.log`、
   `vectorstore/` 与用户输出目录都没有改动。
+
+---
+
+## v0.6.1 修复（验收清单，不新增功能）
+
+- **真实流式单终态**：`RealStreamWorker` 成功/停止只发 `finished_text`，异常只发
+  `failed(错误, 已写内容)`，二者互斥；失败不会再被「生成完成，保留 0 字」覆盖，
+  已写内容仍保存到 `drafts/NNNN.partial.md`；
+- **设定库损坏保护**：加载时逐文件校验，解析失败直接报 `BibleDegradedError`，
+  不再把空结构当正常数据；保存前比对磁盘条目数，现有文件非空而内存为空/加载失败
+  时拒绝覆盖，并先备份到 `story_bible/backup/<时间戳>/`；每次成功保存还会更新
+  `story_bible/backup/last-good/`，损坏后可用 `restore_last_good()` 或手动复制恢复；
+- **依赖拆分**：`requirements.txt` 只留核心（PySide6，安装后约 650 MB）；
+  `requirements-optional.txt` 放 chromadb（约 200 MB，按需）；
+  `requirements-dev.txt` 供测试；不再安装项目从未 import 的 torch / CUDA（约 5.8 GB）；
+- **检索降级进界面**：检索降级原因写入 `ChapterResult.degraded`，章表状态栏直接显示，
+  不必再去翻 `drafts/NNNN.context.json`；
+- **fsync 可配置**：默认批量/延迟落盘；`AINOVEL_FSYNC=1` 时逐次 `fsync`，
+  耗时记录在 `ainovel.util.write_stats()`；
+- **导入无副作用**：`import novel_generator` / `import main` 不再在 CWD 创建
+  `app.log` 或 `config.json`，日志与配置只在 `main()` 启动时初始化。
 
 ---
 
@@ -94,10 +116,24 @@ branch / note / source / meta / text`。
 
 ---
 
-## 4. 测试（v0.6 新增）
+## 4. 测试（v0.6 新增，v0.6.1 补充回归）
+
+先装测试依赖（会一并装核心与可选运行时）：
+
+```bash
+python -m pip install -r requirements-dev.txt
+```
+
+再跑全量测试：
 
 ```bash
 python -m pytest tests -q
+```
+
+没有显示器 / Linux 服务器上跑 Qt 测试时：
+
+```bash
+QT_QPA_PLATFORM=offscreen python -m pytest tests -q
 ```
 
 v0.6 新增用例：
@@ -113,6 +149,13 @@ v0.6 新增用例：
 - 写作台段落编辑保存草稿、span 修订保存 revision 版本；
 - 体检中心合并评审、评审不可用时降级并标注原因；
 - 真实流式 worker 停止后保留已写内容到 `drafts/NNNN.partial.md`。
+
+v0.6.1 回归用例：
+
+- 真实流式「服务未启动」只发一次 `failed`，不会紧接着发 `finished_text`；
+- 设定库 JSON 损坏 → 加载报错 → 保存被拒 → 备份生成 → 从备份恢复后可正常读取；
+- `import novel_generator` / `import main` 不在 CWD 生成 `app.log` / `config.json`；
+- `AINOVEL_FSYNC` 开关与写盘耗时统计。
 
 全部测试离线运行，只使用 mock provider 与假 HTTP 响应，不访问真实 API。
 

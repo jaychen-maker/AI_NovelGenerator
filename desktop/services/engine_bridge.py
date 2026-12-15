@@ -464,8 +464,8 @@ class RealStreamWorker(QThread):
     """
 
     chunk = Signal(str)
-    finished_text = Signal(str, bool)  # (全文, 是否被停止/中断)
-    failed = Signal(str)
+    finished_text = Signal(str, bool)  # 唯一成功终态：(全文, 是否被停止)
+    failed = Signal(str, str)          # 唯一失败终态：(错误信息, 已写内容)
     stats = Signal(dict)
 
     def __init__(self, project_dir: str, chapter: int, *, roles: Optional[Dict[str, Any]] = None,
@@ -488,7 +488,7 @@ class RealStreamWorker(QThread):
         self.chunk.emit(piece)
 
     def run(self) -> None:  # QThread 入口
-        stopped = False
+        # 单终态：成功/停止走 finished_text，异常走 failed，二者互斥且只发一次
         try:
             request = build_stream_request(self.project_dir, self.chapter)
             router = RoleRouter(self.roles, providers=self.providers)
@@ -505,6 +505,7 @@ class RealStreamWorker(QThread):
             else:  # 没有流式实现的 provider 退化为一次性返回
                 response = provider.complete(binding, request)
                 self._on_chunk(response.text)
+                stopped = self._stop
             cost = compute_cost(binding, getattr(response, "prompt_tokens", 0),
                                 getattr(response, "completion_tokens", 0))
             payload = {
@@ -523,8 +524,8 @@ class RealStreamWorker(QThread):
             except Exception:  # 日志写失败不影响正文保留
                 pass
         except Exception as error:
-            self.failed.emit(f"{type(error).__name__}: {error}")
-            stopped = self._stop or bool(self._parts)
+            self.failed.emit(f"{type(error).__name__}: {error}", "".join(self._parts))
+            return
         self.finished_text.emit("".join(self._parts), stopped)
 
 
@@ -574,6 +575,10 @@ class RunChaptersWorker(QThread):
                 result = report.chapters[-1] if report.chapters else None
                 ok = bool(result and result.committed and not report.stopped_reason)
                 message = (result.message if result else "") or report.stopped_reason or ""
+                degraded = list(getattr(result, "degraded", None) or [])
+                if degraded:
+                    note = "；降级：" + "、".join(degraded[:4])
+                    message = (message + note) if message else note.lstrip("；")
             except Exception as error:  # 单章异常只影响本章
                 message = f"{type(error).__name__}: {error}"
             if ok:

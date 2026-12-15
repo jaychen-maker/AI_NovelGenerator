@@ -47,22 +47,21 @@ source .venv/bin/activate || {
 
 python -m pip install --upgrade pip >/dev/null 2>&1 || true
 
-echo "检查 PySide6 ..."
-if ! python -c 'import PySide6' >/dev/null 2>&1; then
-  echo "安装 PySide6（首次需要联网，约几十 MB）..."
-  if ! python -m pip install "PySide6>=6.6"; then
-    echo "PySide6 安装失败。请检查网络或换用国内镜像："
-    echo "  python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple PySide6"
+echo "安装核心依赖（PySide6，安装后约 650 MB）..."
+if ! python -m pip install -r requirements.txt; then
+  echo "核心依赖安装失败，尝试国内镜像..."
+  if ! python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt; then
+    echo "PySide6 安装失败。请检查网络后重试："
+    echo "  python -m pip install -r requirements.txt"
     pause
     exit 1
   fi
 fi
 
-if [ -f "requirements.txt" ]; then
-  echo "安装可选依赖（检索 / 嵌入；失败不影响离线写作）..."
-  if ! python -m pip install -r requirements.txt; then
-    echo "可选依赖安装失败：界面仍可启动，检索会自动回退关键词。"
-  fi
+if [ -f "requirements-optional.txt" ]; then
+  echo "可选：语义检索需要 chromadb（约 200 MB），按需安装："
+  echo "  python -m pip install -r requirements-optional.txt"
+  echo "不装也能写作，检索会自动降级并在界面提示原因。"
 fi
 
 echo "启动 AINovel 桌面端..."

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import __version__
 from ..services import engine_bridge
 from ..widgets import card, page_header, stat_block
 
@@ -29,7 +30,8 @@ class HomePage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(16)
-        layout.addWidget(page_header("首页", "项目总览与快捷入口；v0.3 先打通首页 / 章表 / 写作台。"))
+        layout.addWidget(page_header(
+            "首页", f"v{__version__}　项目总览与快捷入口；从向导建项目，章表写作，体检中心查问题。"))
 
         self.open_btn = QPushButton("打开项目")
         self.open_btn.clicked.connect(self.window.open_project_dialog)

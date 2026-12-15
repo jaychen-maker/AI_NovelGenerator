@@ -38,6 +38,7 @@ class ChaptersPage(QWidget):
         self._worker: engine_bridge.RunChaptersWorker | None = None
         self.failed: List[int] = []
         self.last_error = ""
+        self.last_degraded = ""
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
@@ -161,6 +162,7 @@ class ChaptersPage(QWidget):
                 QMessageBox.warning(self, "批量重跑受限", message)
             return False
         self.last_error = ""
+        self.last_degraded = ""
         self.run_btn.setEnabled(False)
         self.retry_btn.setEnabled(False)
         self.status_label.setText(f"正在重跑第 {', '.join(str(ch) for ch in targets)} 章…")
@@ -195,6 +197,11 @@ class ChaptersPage(QWidget):
             self.status_label.setText(f"第 {chapter} 章：{'完成' if ok else '失败'} · {message}")
         else:
             self.status_label.setText(f"第 {chapter} 章：{'完成' if ok else '失败'}")
+        # 本轮结束会刷新状态栏，这里把检索等降级原因留到最后一起显示
+        if message and "降级" in message:
+            self.last_degraded = f"第 {chapter} 章 {message}"
+        elif not ok and message:
+            self.last_degraded = f"第 {chapter} 章失败：{message}"
 
     def _on_finished(self, summary: Dict[str, object]) -> None:
         self._worker = None
@@ -206,6 +213,7 @@ class ChaptersPage(QWidget):
         self.status_label.setText(
             f"本轮完成 {committed}/{total} 章"
             + (f"；失败章：{', '.join(str(ch) for ch in failed)}（可点「重试失败章」）" if failed else "")
+            + (f"　·　{self.last_degraded}" if self.last_degraded else "")
         )
         self._update_buttons()
 

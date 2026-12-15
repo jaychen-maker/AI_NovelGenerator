@@ -16,12 +16,23 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import sys
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from ..errors import ProjectError
+from ..errors import BibleDegradedError, ProjectError
 
 _MODULE = None
+
+# 与 novel_generator/story_bible.py 的 _BIBLE_FILES 保持一致
+BIBLE_FILES: Dict[str, str] = {
+    "world": "world.json",
+    "characters": "characters.json",
+    "relations": "relations.json",
+    "threads": "threads.json",
+    "chapter_plan": "chapter_plan.json",
+}
 
 
 def _repo_root() -> str:
@@ -60,12 +71,144 @@ def bible_exists(project_dir: str) -> bool:
     return _sb().bible_exists(project_dir)
 
 
-def load_bible_docs(project_dir: str) -> Dict[str, Any]:
+def _entry_counts(docs: Dict[str, Any]) -> Dict[str, int]:
+    """各文件里「有效条目」的数量，用于防止空结构覆盖非空文件。"""
+    world = docs.get("world") or {}
+    return {
+        "world": sum(len(world.get(key) or []) for key in
+                     ("rules", "geography", "factions", "timeline", "taboos")),
+        "characters": len((docs.get("characters") or {}).get("characters") or []),
+        "relations": len((docs.get("relations") or {}).get("relations") or []),
+        "threads": len((docs.get("threads") or {}).get("threads") or []),
+        "chapter_plan": len((docs.get("chapter_plan") or {}).get("chapters") or []),
+    }
+
+
+def inspect_bible(project_dir: str) -> Dict[str, Any]:
+    """逐文件检查：缺失允许；存在但解析失败/顶层不是对象记为 degraded。"""
+    root = bible_dir(project_dir)
+    health: Dict[str, Any] = {"degraded": False, "errors": [], "files": {}, "docs": {}}
+    for key, filename in BIBLE_FILES.items():
+        path = os.path.join(root, filename)
+        info: Dict[str, Any] = {"path": path, "exists": os.path.exists(path),
+                                "bytes": 0, "ok": True, "error": "", "entries": 0}
+        if info["exists"]:
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    raw = handle.read()
+                info["bytes"] = len(raw.encode("utf-8"))
+                data = json.loads(raw) if raw.strip() else None
+                if not isinstance(data, dict):
+                    raise ValueError("顶层不是 JSON 对象")
+                health["docs"][key] = data
+                info["entries"] = _entry_counts({key: data})[key]
+            except (OSError, json.JSONDecodeError, ValueError) as error:
+                info["ok"] = False
+                info["error"] = f"{type(error).__name__}: {error}"
+                health["degraded"] = True
+                health["errors"].append(f"{filename}：{info['error']}")
+        health["files"][key] = info
+    return health
+
+
+def bible_health(project_dir: str) -> Dict[str, Any]:
+    """供界面展示的设定库健康信息（不含正文文档）。"""
+    health = inspect_bible(project_dir)
+    health.pop("docs", None)
+    return health
+
+
+def backup_bible(project_dir: str) -> str:
+    """把现有五份 JSON 复制到 story_bible/backup/<时间戳>/，返回备份目录。"""
+    root = bible_dir(project_dir)
+    existing = [name for name in BIBLE_FILES.values()
+                if os.path.isfile(os.path.join(root, name))]
+    if not existing:
+        return ""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = os.path.join(root, "backup", stamp)
+    suffix = 1
+    while os.path.exists(target):
+        suffix += 1
+        target = os.path.join(root, "backup", f"{stamp}-{suffix}")
+    os.makedirs(target, exist_ok=True)
+    for name in existing:
+        shutil.copy2(os.path.join(root, name), os.path.join(target, name))
+    return target
+
+
+def _last_good_dir(project_dir: str) -> str:
+    return os.path.join(bible_dir(project_dir), "backup", "last-good")
+
+
+def snapshot_last_good(project_dir: str) -> str:
+    """保存成功后留一份最近可用快照；文件已损坏时跳过，避免覆盖好快照。"""
+    health = inspect_bible(project_dir)
+    if health["degraded"]:
+        return ""
+    existing = [name for key, name in BIBLE_FILES.items()
+                if health["files"][key]["exists"]]
+    if not existing:
+        return ""
+    target = _last_good_dir(project_dir)
+    os.makedirs(target, exist_ok=True)
+    for name in existing:
+        shutil.copy2(os.path.join(bible_dir(project_dir), name),
+                     os.path.join(target, name))
+    return target
+
+
+def restore_last_good(project_dir: str) -> str:
+    """把最近一次可用快照复制回 story_bible，返回来源目录。"""
+    source = _last_good_dir(project_dir)
+    if not os.path.isdir(source) or not os.listdir(source):
+        raise BibleDegradedError("没有可恢复的设定库快照（story_bible/backup/last-good 不存在）")
+    root = bible_dir(project_dir)
+    os.makedirs(root, exist_ok=True)
+    for name in BIBLE_FILES.values():
+        origin = os.path.join(source, name)
+        if os.path.isfile(origin):
+            shutil.copy2(origin, os.path.join(root, name))
+    return source
+
+
+def load_bible_docs(project_dir: str, *, strict: bool = True) -> Dict[str, Any]:
+    """读取五份 JSON；损坏时默认抛错，绝不把空结构当成正常数据返回。"""
+    health = inspect_bible(project_dir)
+    if health["degraded"] and strict:
+        raise BibleDegradedError(
+            "设定库读取失败：" + "；".join(health["errors"]),
+            paths=[item["path"] for item in health["files"].values() if not item["ok"]],
+        )
     return _sb().load_bible(project_dir)
 
 
-def save_bible_docs(project_dir: str, docs: Dict[str, Any]) -> None:
+def save_bible_docs(project_dir: str, docs: Dict[str, Any], *,
+                    allow_shrink: bool = False) -> None:
+    """保存前比对磁盘：损坏或空结构覆盖非空文件时拒绝写入，并先备份。"""
+    health = inspect_bible(project_dir)
+    paths = [item["path"] for item in health["files"].values()]
+    if health["degraded"]:
+        backup = backup_bible(project_dir)
+        hint = "可用 story_bible/backup/last-good 恢复" if os.path.isdir(_last_good_dir(project_dir)) else ""
+        raise BibleDegradedError(
+            "设定库文件损坏，已拒绝写回以防丢数据：" + "；".join(health["errors"])
+            + (f"（{hint}）" if hint else ""),
+            paths=[item["path"] for item in health["files"].values() if not item["ok"]],
+            backup_dir=backup,
+        )
+    old_counts = _entry_counts(health["docs"])
+    new_counts = _entry_counts(docs)
+    shrunk = [key for key, old in old_counts.items() if old > 0 and new_counts[key] == 0]
+    if shrunk and not allow_shrink:
+        backup = backup_bible(project_dir)
+        detail = "、".join(f"{key} {old_counts[key]}→0" for key in shrunk)
+        raise BibleDegradedError(
+            f"内存中的设定库为空而磁盘上仍有数据（{detail}），已拒绝覆盖",
+            paths=paths, backup_dir=backup,
+        )
     _sb().save_bible(project_dir, docs)
+    snapshot_last_good(project_dir)
 
 
 def project_state(project_dir: str, chapter: Optional[int] = None) -> Dict[str, Any]:
@@ -257,6 +400,7 @@ def init_bible(
             "chapter_plan": plan_doc,
         },
     )
+    snapshot_last_good(project_dir)
     return True
 
 

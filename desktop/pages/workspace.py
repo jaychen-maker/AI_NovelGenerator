@@ -399,8 +399,23 @@ class WorkspacePage(QWidget):
         cursor.insertText(piece)
         self.editor.setTextCursor(cursor)
 
-    def _on_stream_failed(self, message: str) -> None:
-        self.status_label.setText(f"第 {self._current_chapter} 章 · 流式生成失败：{message}（已写内容会保留）")
+    def _on_stream_failed(self, message: str, text: str) -> None:
+        """失败是唯一终态：在这里收尾，不能再被 finished_text 覆盖成「生成完成」。"""
+        self._worker = None
+        self.generate_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        chapter = self._current_chapter
+        saved_path = ""
+        if text.strip() and chapter is not None and self.window.project_dir:
+            saved_path = engine_bridge.save_partial(self.window.project_dir, chapter, text)
+        words = count_cjk_words(text)
+        self.status_label.setText(
+            f"第 {chapter} 章 · 流式生成失败：{message}"
+            + (f"　·　已保留 {words} 字 → {saved_path}" if saved_path else "　·　没有已写内容可保留")
+        )
+        self._issues = []
+        self._audited_text = ""
+        self._populate_issues([])
 
     def _on_stream_stats(self, payload: Dict[str, Any]) -> None:
         self._last_stats = dict(payload or {})

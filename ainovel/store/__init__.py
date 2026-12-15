@@ -4,11 +4,13 @@
 
 from .bible import (  # noqa: F401
     append_delta,
+    bible_health,
     delta_path,
     init_bible,
     load_bible_docs,
     load_deltas,
     project_state,
+    restore_last_good,
     validate_delta,
 )
 from .journal import Journal  # noqa: F401

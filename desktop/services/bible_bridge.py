@@ -86,6 +86,7 @@ def load_overview(project_dir: str) -> Dict[str, Any]:
         "categories": rows,
         "validation": bible.validate_bible(project_dir),
         "counts": {category: len(items) for category, items in rows.items()},
+        "health": bible.bible_health(project_dir),
     }
 
 
@@ -127,5 +128,5 @@ def delete_entry(project_dir: str, category: str, index: int) -> bool:
     entries.pop(index)
     if any(item.get("level") == "ERROR" for item in bible.validate_bible_docs(docs)):
         return False
-    bible.save_bible_docs(project_dir, docs)
+    bible.save_bible_docs(project_dir, docs, allow_shrink=True)
     return True

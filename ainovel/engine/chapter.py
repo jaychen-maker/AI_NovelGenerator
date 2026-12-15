@@ -130,7 +130,7 @@ class ChapterRunner:
         degraded: List[str] = []
 
         # 1) context
-        pack, ctx_hash = self._ensure_context(chapter, plan_row, guidance, word_target)
+        pack, ctx_hash = self._ensure_context(chapter, plan_row, guidance, word_target, degraded)
         self._mark(state, "context", ctx_hash)
         self._save_state(chapter, state)
         if stop_after == "context":
@@ -190,7 +190,7 @@ class ChapterRunner:
 
     # ------------------------------------------------------------------ 步骤
     def _ensure_context(self, chapter: int, plan_row: Dict[str, Any], guidance: str,
-                        word_target: int) -> Tuple[ContextPack, str]:
+                        word_target: int, degraded: List[str]) -> Tuple[ContextPack, str]:
         budget = Budget.from_settings(self.settings)
         projection = bible.project_state(self.store.root, max(0, chapter - 1))
 
@@ -199,6 +199,9 @@ class ChapterRunner:
             self._retrieval_ready = ensure_retrieval_index(self.store, cfg_override=self.retrieval)
         retrieved = retrieval_search(self.store, build_query(plan_row, projection), chapter=chapter,
                                      cfg_override=self.retrieval)
+        # 检索降级原因同步进 ChapterResult，界面可直接展示，不必去翻 context.json
+        for reason in retrieved.degraded or []:
+            degraded.append(f"retrieval_degraded：{reason}")
         pack = build_context(
             self.store,
             chapter,

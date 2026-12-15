@@ -9,10 +9,23 @@ import json
 import os
 import re
 import tempfile
+import time
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+
+# 落盘统计：测试与界面可读取；满足「记录耗时」
+WRITE_STATS: Dict[str, float] = {"writes": 0, "fsyncs": 0, "write_ms": 0.0, "fsync_ms": 0.0}
+
+
+def fsync_enabled() -> bool:
+    """默认批量/延迟落盘；AINOVEL_FSYNC=1 时每次写入都 fsync。"""
+    return os.environ.get("AINOVEL_FSYNC", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def write_stats() -> Dict[str, float]:
+    return dict(WRITE_STATS)
 
 
 def now_iso() -> str:
@@ -25,16 +38,23 @@ def ensure_dir(path: str) -> str:
 
 
 def atomic_write_text(path: str, text: str) -> None:
-    """临时文件 + fsync + os.replace，崩溃不留下半截文件。"""
+    """临时文件 + os.replace；默认不逐次 fsync，AINOVEL_FSYNC=1 时强制。"""
     directory = os.path.dirname(os.path.abspath(path))
     ensure_dir(directory)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".part")
+    started = time.perf_counter()
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
-            os.fsync(f.fileno())
+            WRITE_STATS["write_ms"] += (time.perf_counter() - started) * 1000.0
+            if fsync_enabled():
+                fsync_started = time.perf_counter()
+                os.fsync(f.fileno())
+                WRITE_STATS["fsync_ms"] += (time.perf_counter() - fsync_started) * 1000.0
+                WRITE_STATS["fsyncs"] += 1
         os.replace(tmp, path)
+        WRITE_STATS["writes"] += 1
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
