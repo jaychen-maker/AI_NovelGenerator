@@ -19,10 +19,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..services import engine_bridge
+from ..services import engine_bridge, user_config
 from ..widgets import page_header
 
 SEVERITY_LABELS = {"blocker": "阻断", "major": "严重", "minor": "提示"}
+SOURCE_LABELS = {"rule": "规则", "style": "文风", "reviewer": "评审"}
 
 
 class HealthPage(QWidget):
@@ -32,14 +33,15 @@ class HealthPage(QWidget):
         self.items: List[Dict[str, Any]] = []
         self.ignored_count = 0
         self.last_report: Dict[str, Any] = {}
+        self.last_review: Dict[str, Any] = {}
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(12)
         layout.addWidget(page_header(
             "体检中心",
-            "对全书已写章节跑一致性规则与文风规则（不调用模型）；按严重度排序，"
-            "点「位置」列跳到写作台对应段落。",
+            "规则与文风检查 + 设置里的校验角色 LLM 评审；合并去重、按严重度排序，"
+            "点「位置」列跳到写作台对应段落。评审不可用时只显示规则结果并标注原因。",
         ))
 
         controls = QHBoxLayout()
@@ -92,12 +94,15 @@ class HealthPage(QWidget):
             self.summary.setText("尚未打开项目")
             return {}
         ignored = list(self.window.user_config.get("ignored_issues") or [])
+        roles = user_config.engine_roles_config(self.window.user_config)
+        reviewer = user_config.find_role(self.window.user_config, "reviewer")
         try:
-            report = engine_bridge.health_report(project_dir, ignored)
+            report = engine_bridge.health_report(project_dir, ignored, roles=roles, reviewer=reviewer)
         except Exception as error:
             self.summary.setText(f"体检失败：{type(error).__name__}: {error}")
             return {}
         self.last_report = report
+        self.last_review = report.get("review") or {}
         self.ignored_count = int(report.get("ignored_count") or 0)
         self.items = [item for item in report["items"] if not item.get("ignored")]
         for row, item in enumerate(self.items):
@@ -111,7 +116,7 @@ class HealthPage(QWidget):
             cells = [
                 severity,
                 location,
-                "规则" if item.get("kind") == "rule" else "文风",
+                SOURCE_LABELS.get(str(item.get("kind") or ""), "规则"),
                 str(item.get("code") or ""),
                 str(item.get("message") or ""),
             ]
@@ -123,10 +128,23 @@ class HealthPage(QWidget):
         self.summary.setText(
             f"扫描 {report.get('scanned_chapters') or 0} 章 · "
             f"阻断 {by.get('blocker', 0)} / 严重 {by.get('major', 0)} / 提示 {by.get('minor', 0)}"
-            f"　·　已忽略 {self.ignored_count}"
+            f"　·　已忽略 {self.ignored_count}　·　{self._review_text()}"
             + ("" if self.items else "　·　没有待处理问题")
         )
         return report
+
+    def _review_text(self) -> str:
+        review = self.last_review or {}
+        if not review.get("enabled"):
+            return "评审：未启用（在设置里配置「校验」角色）"
+        model = review.get("model") or "reviewer"
+        degraded = list(review.get("degraded") or [])
+        if degraded:
+            reason = degraded[0]
+            if len(degraded) > 1:
+                reason += f" 等 {len(degraded)} 处"
+            return f"评审：{model} 不可用/降级，仅规则结果（{reason}）"
+        return f"评审：{model} · {review.get('chapters') or 0} 章 · {review.get('issues') or 0} 条"
 
     # ------------------------------------------------------------------ 定位 / 忽略
     def _selected_row(self) -> Optional[int]:

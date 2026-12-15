@@ -60,6 +60,27 @@ def apply_revisions(text: str, revised: List[Dict[str, Any]]) -> Tuple[str, int]
     return "\n\n".join(updated), replaced
 
 
+def apply_span_revision(text: str, span: Optional[List[int]], replacement: str) -> Tuple[str, bool]:
+    """把 [start, end) 的原文替换成 replacement；返回 (新文本, 是否真正替换)。
+
+    只接受落在正文范围内的 span，越界、空 span 或替换后无变化都返回 False，
+    保证写作台的「应用修订建议」不会误删其它内容。
+    """
+    if not span or len(span) != 2:
+        return text, False
+    try:
+        start, end = int(span[0]), int(span[1])
+    except (TypeError, ValueError):
+        return text, False
+    source = text or ""
+    if start < 0 or end < start or end > len(source):
+        return text, False
+    new_text = str(replacement or "")
+    if source[start:end] == new_text:
+        return text, False
+    return source[:start] + new_text + source[end:], True
+
+
 def issues_for_revision(issues: List[Issue]) -> List[Dict[str, Any]]:
     return [
         {

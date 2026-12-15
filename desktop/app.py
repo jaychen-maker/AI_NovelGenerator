@@ -36,8 +36,8 @@ from .command_palette import CommandPalette
 from .pages.bible import BiblePage
 from .pages.chapters import ChaptersPage
 from .pages.health import HealthPage
+from .pages.history import HistoryPage
 from .pages.home import HomePage
-from .pages.placeholder import PlaceholderPage
 from .pages.recap import RecapPage
 from .pages.settings import SettingsPage
 from .pages.wizard import WizardPage
@@ -125,15 +125,7 @@ class MainWindow(QMainWindow):
             "workspace": WorkspacePage(self),
             "recap": RecapPage(self),
             "health": HealthPage(self),
-            "history": PlaceholderPage(
-                "版本历史",
-                "草稿、终稿与部分片段的时间线。",
-                [
-                    "章节差异视图（行级 / 段落级）",
-                    "回滚到某个草稿版本",
-                    "对比两次批量重跑的结果",
-                ],
-            ),
+            "history": HistoryPage(self),
             "settings": SettingsPage(self),
         }
         for key, _label in NAV_ITEMS:
@@ -150,6 +142,7 @@ class MainWindow(QMainWindow):
         self.settings_page: SettingsPage = self.pages["settings"]  # type: ignore[assignment]
         self.health_page: HealthPage = self.pages["health"]  # type: ignore[assignment]
         self.recap_page: RecapPage = self.pages["recap"]  # type: ignore[assignment]
+        self.history_page: HistoryPage = self.pages["history"]  # type: ignore[assignment]
 
         self._shortcuts = []
         for sequence in ("Ctrl+K", "Meta+K"):

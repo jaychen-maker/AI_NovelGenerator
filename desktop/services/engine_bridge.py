@@ -5,8 +5,9 @@
 约束：
 - 不复制生成/账本/检索逻辑，只调用 `ainovel.api` 与 `ainovel.store` 的公开入口；
 - 批量重跑上限 3 章是界面策略（长任务保护），在 `batch_allowed` 里集中判断；
-- 流式生成这一轮是 mock 占位，不发真实模型请求，停止后把已写内容存为
-  `drafts/NNNN.partial.md`，绝不覆盖草稿与终稿。
+- 写作台编辑只写 `drafts/NNNN.draft.md` 并记一条版本；终稿仍由引擎 commit 写 chapters/；
+- 流式生成走 OpenAI 兼容 SSE / Ollama JSONL，停止后把已写内容存为
+  `drafts/NNNN.partial.md`，绝不覆盖草稿与终稿；mock 模式保留。
 """
 
 from __future__ import annotations
@@ -19,15 +20,22 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from PySide6.QtCore import QThread, Signal
 
 from ainovel import api
+from ainovel.domain import LLMRequest
+from ainovel.errors import LLMError
+from ainovel.llm.cost import compute_cost
+from ainovel.llm.providers import build_provider
 from ainovel.llm.roles import default_style_profile
+from ainovel.llm.router import RoleRouter
+from ainovel.prompts import templates
 from ainovel.quality import rules as rule_checks
 from ainovel.quality import style as style_checks
-from ainovel.store import bible
+from ainovel.quality.merge import SEVERITY_ORDER, merge_issues
+from ainovel.store import bible, versions
+from ainovel.store.journal import Journal
 from ainovel.store.project import ProjectStore
-from ainovel.util import atomic_write_text, count_cjk_words, read_json, read_text, sha1_of
+from ainovel.util import atomic_write_text, count_cjk_words, read_json, read_text
 
 BATCH_LIMIT = 3
-SEVERITY_ORDER = {"blocker": 0, "major": 1, "minor": 2}
 
 
 # --------------------------------------------------------------------------- 同步查询
@@ -111,25 +119,27 @@ def plan_for(project_dir: str, chapter: int) -> Dict[str, Any]:
 # --------------------------------------------------------------------------- 体检 / 前情
 
 
-def _issue_key(chapter: int, issue: Dict[str, Any]) -> str:
-    return sha1_of(chapter, issue.get("code"), issue.get("paragraph"),
-                   (issue.get("message") or "")[:60])[:16]
+def health_report(project_dir: str, ignored: Optional[Iterable[str]] = None, *,
+                  roles: Optional[Dict[str, Any]] = None,
+                  reviewer: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """全书规则 + 文风体检，可选合并 reviewer LLM 评审。
 
-
-def health_report(project_dir: str, ignored: Optional[Iterable[str]] = None) -> Dict[str, Any]:
-    """全书规则 + 文风体检；不调用模型，按严重度排序并带段落定位。"""
+    - 规则与文风永远跑，不依赖模型；
+    - 传了 `roles`（引擎角色链）与 `reviewer`（设置里的校验角色）时逐章调 LLM 评审；
+    - 评审失败/降级只记录原因，界面仍展示规则结果。
+    """
     store = ProjectStore(project_dir)
     plans = store.chapter_plans()
     profile = store.style_profile() or default_style_profile()
-    ignored_keys = set(ignored or [])
-    items: List[Dict[str, Any]] = []
-    scanned = 0
+    ignored_keys = list(ignored or [])
+    rule_items: List[Dict[str, Any]] = []
+    texts: Dict[int, str] = {}
     for chapter in sorted(plans):
         text = read_text(store.paths.final_md(chapter)).strip() or \
             read_text(store.paths.draft_md(chapter)).strip()
         if not text:
             continue
-        scanned += 1
+        texts[chapter] = text
         projection = bible.project_state(store.root, max(0, chapter - 1))
         issues = rule_checks.check_rules(
             text=text, chapter=chapter, plan=plans[chapter],
@@ -141,23 +151,47 @@ def health_report(project_dir: str, ignored: Optional[Iterable[str]] = None) -> 
         for issue in issues:
             data = issue.to_dict()
             data["chapter"] = chapter
-            data["key"] = _issue_key(chapter, data)
-            data["ignored"] = data["key"] in ignored_keys
-            items.append(data)
+            rule_items.append(data)
 
-    items.sort(key=lambda item: (
-        SEVERITY_ORDER.get(item.get("severity"), 3),
-        int(item.get("chapter") or 0),
-        item.get("paragraph") if item.get("paragraph") is not None else 9999,
-    ))
+    review = {
+        "enabled": bool(roles and reviewer),
+        "available": False,
+        "chapters": 0,
+        "issues": 0,
+        "degraded": [],
+        "model": "",
+    }
+    review_items: List[Dict[str, Any]] = []
+    if review["enabled"]:
+        role = dict(reviewer or {})
+        review["model"] = f"{role.get('provider') or '?'}/{role.get('model') or ''}".rstrip("/")
+        for chapter, text in texts.items():
+            try:
+                result = api.review_chapter(project_dir, chapter, roles=roles, text=text)
+            except Exception as error:  # 评审不可用不能拖垮体检
+                review["degraded"].append(f"第 {chapter} 章：{type(error).__name__}: {error}")
+                continue
+            review["chapters"] += 1
+            for reason in result.get("degraded") or []:
+                review["degraded"].append(f"第 {chapter} 章：{reason}")
+            for issue in result.get("issues") or []:
+                data = dict(issue)
+                data["chapter"] = chapter
+                data["kind"] = "reviewer"
+                review_items.append(data)
+        review["issues"] = len(review_items)
+        review["available"] = bool(review["chapters"] and not review["degraded"])
+
+    items = merge_issues(rule_items, review_items, ignored_keys=ignored_keys)
     by_severity = {key: 0 for key in SEVERITY_ORDER}
     for item in items:
         by_severity[item.get("severity", "minor")] = by_severity.get(item.get("severity", "minor"), 0) + 1
     return {
         "items": items,
-        "scanned_chapters": scanned,
+        "scanned_chapters": len(texts),
         "ignored_count": sum(1 for item in items if item.get("ignored")),
         "by_severity": by_severity,
+        "review": review,
     }
 
 
@@ -249,6 +283,98 @@ def test_connection(role: Dict[str, Any]) -> Tuple[bool, str]:
 
 
 
+# --------------------------------------------------------------------------- 版本历史 / 写作台保存
+
+
+def version_list(project_dir: str, chapter: int) -> List[Dict[str, Any]]:
+    return versions.list_versions(project_dir, chapter)
+
+
+def version_summary(project_dir: str, chapter: int) -> Dict[str, Any]:
+    return versions.chapter_summary(project_dir, chapter)
+
+
+def version_load(project_dir: str, chapter: int, version_id: str) -> Dict[str, Any]:
+    return versions.load_version(project_dir, chapter, version_id)
+
+
+def version_compare(project_dir: str, chapter: int, version_id: str, *,
+                    against: str = "previous",
+                    current_text: Optional[str] = None) -> Dict[str, Any]:
+    """把某个版本与「上一版」或「当前正文」做段级比较。"""
+    rows = versions.list_versions(project_dir, chapter)
+    target = versions.load_version(project_dir, chapter, version_id)
+    if not target:
+        raise ValueError(f"版本不存在：{version_id}")
+    target_label = f"{versions.KIND_LABELS.get(target.get('kind'), target.get('kind'))} {version_id}"
+    if against == "current":
+        old_text = target.get("text") or ""
+        new_text = current_text if current_text is not None else \
+            (chapter_text(project_dir, chapter).get("text") or "")
+        old_label, new_label = target_label, "当前正文"
+        old_summary = versions.summarize(target)
+        new_summary = {"kind": "current", "chapter": chapter, "chars": len(new_text)}
+    else:
+        ids = [row["id"] for row in rows]
+        index = ids.index(version_id) if version_id in ids else -1
+        older_id = ids[index + 1] if 0 <= index < len(ids) - 1 else ""
+        if not older_id:
+            return {
+                "chapter": chapter, "ops": [], "stats": versions.diff_stats([]),
+                "old": {}, "new": versions.summarize(target),
+                "old_label": "", "new_label": target_label,
+            }
+        older = versions.load_version(project_dir, chapter, older_id)
+        old_text = older.get("text") or ""
+        new_text = target.get("text") or ""
+        old_label, new_label = f"版本 {older_id}", target_label
+        old_summary = versions.summarize(older)
+        new_summary = versions.summarize(target)
+    ops = versions.diff_paragraphs(old_text, new_text)
+    return {
+        "chapter": chapter,
+        "ops": ops,
+        "stats": versions.diff_stats(ops),
+        "old": old_summary,
+        "new": new_summary,
+        "old_label": old_label,
+        "new_label": new_label,
+    }
+
+
+def version_restore(project_dir: str, chapter: int, version_id: str) -> Dict[str, Any]:
+    """恢复成新分支：只新增版本记录，旧版本与正文文件都保留。"""
+    row = versions.restore_as_branch(project_dir, chapter, version_id)
+    return versions.summarize(row)
+
+
+def save_partial(project_dir: str, chapter: int, text: str) -> str:
+    """停止流式后保留已写内容；不覆盖草稿与终稿。"""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    atomic_write_text(os.path.join(project_dir, "drafts", f"{int(chapter):04d}.partial.md"),
+                      cleaned + "\n")
+    return f"drafts/{int(chapter):04d}.partial.md"
+
+
+def save_draft(project_dir: str, chapter: int, text: str, *, kind: str = "draft",
+               note: str = "") -> Dict[str, Any]:
+    """写作台保存段落编辑：写 drafts/NNNN.draft.md 并记一条版本。"""
+    store = ProjectStore(project_dir)
+    cleaned = (text or "").strip()
+    if not cleaned:
+        raise ValueError("正文为空，未保存")
+    atomic_write_text(store.paths.draft_md(chapter), cleaned + "\n")
+    row = versions.record_version(store, chapter, cleaned, kind,
+                                  note=note or "写作台保存", source="desktop")
+    return {
+        "path": f"drafts/{int(chapter):04d}.draft.md",
+        "words": count_cjk_words(cleaned),
+        "version": versions.summarize(row),
+    }
+
+
 # --------------------------------------------------------------------------- 流式占位
 
 
@@ -301,6 +427,105 @@ class MockStreamWorker(QThread):
             if self.delay_ms:
                 self.msleep(self.delay_ms)
         self.finished_text.emit("".join(parts), self._stop)
+
+
+# --------------------------------------------------------------------------- 真实流式
+
+
+def build_stream_request(project_dir: str, chapter: int) -> LLMRequest:
+    """按当前章表、上下文与已有计划拼出主笔写作请求（不调用模型）。"""
+    store = ProjectStore(project_dir)
+    plan_row = store.chapter_plan(chapter)
+    word_target = int(plan_row.get("word_target") or store.settings().get("word_target") or 1500)
+    pack = api.build_context(project_dir, chapter)
+    plan = read_json(store.paths.plan_json(chapter), {}) or {}
+    beats = plan.get("beats") or []
+    if beats:
+        beat_block = "【本章节拍】\n" + "\n".join(
+            f"{idx}. " + (
+                "；".join(str(beat.get(key)) for key in ("goal", "action", "turn") if beat.get(key))
+                if isinstance(beat, dict) else str(beat)
+            )
+            for idx, beat in enumerate(beats, 1)
+        )
+    else:
+        goal = plan_row.get("goal") or plan_row.get("title") or "推进本章主线"
+        beat_block = f"【本章节拍】\n1. {goal}"
+    user = templates.draft_prompt(pack.render() + "\n\n" + beat_block, chapter, word_target)
+    return LLMRequest(role="writer", task="draft", system=templates.SYSTEM_WRITER,
+                      user=user, chapter=chapter)
+
+
+class RealStreamWorker(QThread):
+    """真实流式生成：OpenAI 兼容 SSE 或 Ollama JSONL，逐段追加，可中途停止。
+
+    `roles` 是 `user_config.engine_roles_config()` 的结果；`providers` 只给测试注入
+    假 provider 用，正常路径留空即可。
+    """
+
+    chunk = Signal(str)
+    finished_text = Signal(str, bool)  # (全文, 是否被停止/中断)
+    failed = Signal(str)
+    stats = Signal(dict)
+
+    def __init__(self, project_dir: str, chapter: int, *, roles: Optional[Dict[str, Any]] = None,
+                 providers: Optional[Dict[str, Any]] = None, parent=None) -> None:
+        super().__init__(parent)
+        self.project_dir = project_dir
+        self.chapter = int(chapter)
+        self.roles = roles or {}
+        self.providers = dict(providers or {})
+        self._stop = False
+        self._parts: List[str] = []
+
+    def request_stop(self) -> None:
+        self._stop = True
+
+    def _on_chunk(self, piece: str) -> None:
+        if not piece:
+            return
+        self._parts.append(piece)
+        self.chunk.emit(piece)
+
+    def run(self) -> None:  # QThread 入口
+        stopped = False
+        try:
+            request = build_stream_request(self.project_dir, self.chapter)
+            router = RoleRouter(self.roles, providers=self.providers)
+            bindings = router.bindings_for("writer")
+            if not bindings:
+                raise LLMError("写作台没有可用的主笔模型绑定", kind="provider")
+            binding = bindings[0]
+            provider = build_provider(binding, registry=self.providers)
+            stream = getattr(provider, "stream_complete", None)
+            if callable(stream):
+                response = stream(binding, request, on_chunk=self._on_chunk,
+                                  should_stop=lambda: self._stop)
+                stopped = self._stop or str(getattr(response, "finish_reason", "")) == "stopped"
+            else:  # 没有流式实现的 provider 退化为一次性返回
+                response = provider.complete(binding, request)
+                self._on_chunk(response.text)
+            cost = compute_cost(binding, getattr(response, "prompt_tokens", 0),
+                                getattr(response, "completion_tokens", 0))
+            payload = {
+                "chapter": self.chapter,
+                "binding": binding.name,
+                "model": binding.model,
+                "prompt_tokens": int(getattr(response, "prompt_tokens", 0) or 0),
+                "completion_tokens": int(getattr(response, "completion_tokens", 0) or 0),
+                "latency_ms": int(getattr(response, "latency_ms", 0) or 0),
+                "cost_usd": round(cost, 8),
+                "stopped": stopped,
+            }
+            self.stats.emit(payload)
+            try:
+                Journal(ProjectStore(self.project_dir)).append("stream_finished", **payload)
+            except Exception:  # 日志写失败不影响正文保留
+                pass
+        except Exception as error:
+            self.failed.emit(f"{type(error).__name__}: {error}")
+            stopped = self._stop or bool(self._parts)
+        self.finished_text.emit("".join(self._parts), stopped)
 
 
 # --------------------------------------------------------------------------- 批量重跑

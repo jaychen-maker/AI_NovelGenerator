@@ -129,6 +129,13 @@ class ProjectPaths:
     def conflicts_dir(self) -> str:
         return self.p("conflicts")
 
+    @property
+    def versions_dir(self) -> str:
+        return self.p("versions")
+
+    def version_dir(self, chapter: int) -> str:
+        return self.p("versions", f"{chapter:04d}")
+
     def draft_md(self, chapter: int) -> str:
         return self.p("drafts", f"{chapter:04d}.draft.md")
 
@@ -191,6 +198,7 @@ class ProjectStore:
             self.paths.index_dir,
             self.paths.runs_dir,
             self.paths.conflicts_dir,
+            self.paths.versions_dir,
             self.paths.p("story_bible", "deltas"),
         ):
             ensure_dir(directory)

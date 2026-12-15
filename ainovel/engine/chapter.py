@@ -37,7 +37,7 @@ from ..retrieval import ensure_index as ensure_retrieval_index
 from ..retrieval import index_chapter as index_chapter_vectors
 from ..retrieval import index_status as retrieval_index_status
 from ..retrieval import search as retrieval_search
-from ..store import bible, summaries
+from ..store import bible, summaries, versions
 from ..store.journal import Journal
 from ..store.project import ProjectStore
 from ..util import (
@@ -303,6 +303,8 @@ class ChapterRunner:
         if words < word_target * 0.5:
             degraded.append(f"draft_short：{words} 字 < 目标 {word_target} 的 50%")
         atomic_write_text(path, text + "\n")
+        versions.record_version(self.store, chapter, text, "draft",
+                                note="引擎生成草稿", source="engine")
         return text, draft_hash
 
     def _ensure_audit(self, chapter: int, text: str, plan_row: Dict[str, Any],
@@ -395,6 +397,17 @@ class ChapterRunner:
             )
         return issues
 
+    def review_llm(self, chapter: int, text: str, *, role: str = "reviewer",
+                   task: str = "audit") -> Tuple[List[Issue], List[str]]:
+        """只调用 LLM 评审角色（不跑规则），供体检中心合并展示。
+
+        返回 (issues, degraded)；评审不可用时 issues 为空、degraded 写明原因。
+        """
+        degraded: List[str] = []
+        facts = "（仅 LLM 评审；规则层结果由界面单独展示）"
+        issues = self._llm_audit(chapter, text, facts, degraded, role=role, task=task)
+        return issues, degraded
+
     def _revise(self, chapter: int, text: str, report: AuditReport, plan_row: Dict[str, Any],
                 prev_plan: Optional[Dict[str, Any]], word_target: int, max_rounds: int,
                 degraded: List[str]) -> Tuple[str, AuditReport, int]:
@@ -453,6 +466,12 @@ class ChapterRunner:
 
         final_report = AuditReport(chapter=chapter, issues=result.issues, checked_at=now_iso(),
                                    degraded=list(degraded))
+        if result.text.strip() and result.text != text:
+            versions.record_version(
+                self.store, chapter, result.text, "revision",
+                note=f"修订 {result.rounds} 轮", source="engine",
+                meta={"rounds": result.rounds, "converged": result.converged},
+            )
         atomic_write_json(audit_path, final_report.to_dict())
         atomic_write_json(style_path, {
             "chapter": chapter,
@@ -486,6 +505,8 @@ class ChapterRunner:
                                 message="终稿已存在，本次提交按重复处理：不覆盖正文与账本")
 
         atomic_write_text(final_path, text.strip() + "\n")
+        versions.record_version(store, chapter, text, "final",
+                                note="引擎提交终稿", source="engine")
 
         delta, l0, patch_incomplete, extract_source = self._extract(chapter, text, plan_row, degraded)
         duplicate_delta = False

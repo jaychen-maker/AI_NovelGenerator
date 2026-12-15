@@ -30,6 +30,7 @@ __all__ = [
     "run_stage",
     "build_context",
     "audit_chapter",
+    "review_chapter",
     "status",
     "cost_report",
     "estimate",
@@ -233,6 +234,28 @@ def audit_chapter(project_dir: str, chapter: int) -> AuditReport:
     degraded: List[str] = []
     report = runner._detect(chapter, text, plan_row, prev_plan, degraded, with_llm=False)  # noqa: SLF001
     return report
+
+
+def review_chapter(project_dir: str, chapter: int, *, roles: Optional[Dict[str, Any]] = None,
+                   text: Optional[str] = None) -> Dict[str, Any]:
+    """只调用 reviewer 角色做 LLM 评审（体检中心用），不跑规则层。"""
+    store = ProjectStore(project_dir)
+    body = text if text is not None else (
+        read_text(store.paths.final_md(chapter)).strip()
+        or read_text(store.paths.draft_md(chapter)).strip()
+    )
+    if not (body or "").strip():
+        return {"chapter": chapter, "issues": [], "degraded": ["no_text"], "available": False}
+    journal = Journal(store)
+    router, lock = build_router(store, journal=journal, roles_config=roles)
+    runner = ChapterRunner(store, router, journal, policy_lock=lock)
+    issues, degraded = runner.review_llm(chapter, body)
+    return {
+        "chapter": chapter,
+        "issues": [issue.to_dict() for issue in issues],
+        "degraded": list(degraded),
+        "available": not degraded,
+    }
 
 
 def status(project_dir: str) -> Dict[str, Any]:
