@@ -113,6 +113,19 @@ class WorkspacePage(QWidget):
 
         self.window.project_opened.connect(self.refresh)
 
+    # ------------------------------------------------------------------ 状态提示
+    def _notify(self, kind: str, title: str, detail: str = "") -> None:
+        """镜像到窗口顶部常驻横幅；失败不会被后续消息覆盖。"""
+        banner = getattr(self.window, "banner", None)
+        if banner is not None:
+            banner.show_status(kind, title, detail, source="写作台")
+
+    def _set_busy(self, busy: bool) -> None:
+        self.generate_btn.setEnabled(not busy)
+        self.stop_btn.setEnabled(busy)
+        self.save_btn.setEnabled(not busy)
+        self.revise_btn.setEnabled(not busy)
+
     # ------------------------------------------------------------------ 章节列表
     def refresh(self) -> None:
         project_dir = self.window.project_dir
@@ -151,12 +164,14 @@ class WorkspacePage(QWidget):
         project_dir = self.window.project_dir
         if not project_dir:
             self.status_label.setText("先打开项目")
+            self._notify("warning", "还没有打开项目", "先在首页打开或新建项目")
             return False
         try:
             payload = engine_bridge.chapter_text(project_dir, chapter)
             issues, error = engine_bridge.chapter_issues(project_dir, chapter)
         except Exception as exc:
             QMessageBox.critical(self, "打开章节失败", f"{type(exc).__name__}: {exc}")
+            self._notify("danger", f"第 {chapter} 章打开失败", f"{type(exc).__name__}: {exc}")
             return False
         self._current_chapter = int(chapter)
         index = self.chapter_combo.findData(int(chapter))
@@ -172,6 +187,11 @@ class WorkspacePage(QWidget):
         self.status_label.setText(
             f"第 {chapter} 章 · {source} · {payload['words']} 字"
             + (f" · 审校提示：{error}" if error else "")
+        )
+        self._notify(
+            "warning" if error else "info",
+            f"已打开第 {chapter} 章（{source}，{payload['words']} 字）",
+            f"审校提示：{error}" if error else "正文可编辑，保存草稿只写 drafts/",
         )
         return True
 
@@ -206,15 +226,19 @@ class WorkspacePage(QWidget):
         chapter = self._current_chapter
         if not project_dir or chapter is None:
             self.status_label.setText("先打开一章")
+            self._notify("warning", "还没有打开章节", "先在左上角选择章节并点「打开章节」")
             return False
         text = self.editor.toPlainText().strip()
         if not text:
             self.status_label.setText("正文为空，未保存")
+            self._notify("warning", f"第 {chapter} 章正文为空", "没有内容可保存")
             return False
         try:
             payload = engine_bridge.save_draft(project_dir, chapter, text, kind=kind, note=note)
         except Exception as error:
             self.status_label.setText(f"保存失败：{type(error).__name__}: {error}")
+            self._notify("danger", f"第 {chapter} 章保存失败",
+                         f"{type(error).__name__}: {error}")
             return False
         self._audited_text = text
         self._dirty = False
@@ -231,6 +255,12 @@ class WorkspacePage(QWidget):
             f"第 {chapter} 章 · 已保存{label} {payload.get('words')} 字 → {payload.get('path')}"
             f"　·　版本 {version.get('id') or '—'}（{version.get('kind') or kind}）"
             + (f"　·　审校提示：{error}" if error else "")
+        )
+        self._notify(
+            "warning" if error else "success",
+            f"第 {chapter} 章{label}已保存（{payload.get('words')} 字）",
+            f"路径：{payload.get('path')}　版本：{version.get('id') or '—'}"
+            + (f"\n审校提示：{error}" if error else ""),
         )
         return True
 
@@ -314,18 +344,24 @@ class WorkspacePage(QWidget):
         item = self.issue_list.currentItem()
         if not project_dir or chapter is None:
             self.status_label.setText("先打开一章")
+            self._notify("warning", "还没有打开章节", "先打开一章再应用修订")
             return False
         if item is None:
             self.status_label.setText("先在右侧选中一条问题")
+            self._notify("warning", "没有选中问题", "在右侧问题列表选一条带位置的条目")
             return False
         issue = item.data(Qt.UserRole + 1) or {}
         span = issue.get("span")
         if not span or len(span) != 2:
             self.status_label.setText("这条问题没有 span，无法自动替换；可直接编辑正文后保存草稿。")
+            self._notify("warning", "这条问题无法自动替换",
+                         "它没有定位片段；直接改正文再保存草稿即可")
             return False
         current = self.editor.toPlainText()
         if current != self._audited_text:
             self.status_label.setText("正文已改动，先保存草稿并重新审校，再应用修订建议。")
+            self._notify("warning", "正文已改动，先保存草稿",
+                         "应用修订需要正文与审校时一致")
             return False
         start, end = int(span[0]), int(span[1])
         evidence = current[start:end] if 0 <= start < end <= len(current) else ""
@@ -340,6 +376,7 @@ class WorkspacePage(QWidget):
         new_text, replaced = apply_span_revision(current, [start, end], replacement)
         if not replaced:
             self.status_label.setText("替换未生效（span 越界或内容未变化）。")
+            self._notify("warning", "替换未生效", "span 越界，或新内容与原内容相同")
             return False
         self.editor.setPlainText(new_text)
         self.status_label.setText(
@@ -353,6 +390,7 @@ class WorkspacePage(QWidget):
         chapter = self._current_chapter
         if not project_dir or chapter is None:
             self.status_label.setText("先打开一章，再开始生成")
+            self._notify("warning", "还没有打开章节", "先打开一章，再点「生成」")
             return False
         if self._worker is not None and self._worker.isRunning():
             return False
@@ -360,6 +398,8 @@ class WorkspacePage(QWidget):
             plan = engine_bridge.plan_for(project_dir, chapter)
         except Exception as error:
             self.status_label.setText(f"读取章表失败：{type(error).__name__}: {error}")
+            self._notify("danger", f"第 {chapter} 章读取章表失败",
+                         f"{type(error).__name__}: {error}")
             return False
 
         self.editor.clear()
@@ -367,19 +407,22 @@ class WorkspacePage(QWidget):
         self._issues = []
         self._audited_text = ""
         self._populate_issues([])
-        self.generate_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
+        self._set_busy(True)
 
         role = user_config.find_role(self.window.user_config, "writer")
         if str(role.get("provider") or "mock") == "mock":
             worker = engine_bridge.MockStreamWorker(plan)
             self.status_label.setText(f"第 {chapter} 章 · mock 流式生成中…（占位，不发真实请求）")
+            self._notify("info", f"第 {chapter} 章：Mock 占位流式中",
+                         "Mock 不会调用真实模型，生成的是占位文本")
         else:
             roles = user_config.engine_roles_config(self.window.user_config)
             worker = engine_bridge.RealStreamWorker(project_dir, chapter, roles=roles)
             self.status_label.setText(
                 f"第 {chapter} 章 · 真实流式生成中…（{role.get('provider')}/{role.get('model') or '默认模型'}）"
             )
+            self._notify("info", f"第 {chapter} 章：开始真实流式生成",
+                         f"{role.get('provider')} / {role.get('model') or '默认模型'}")
         worker.chunk.connect(self._on_chunk)
         worker.finished_text.connect(self._on_stream_finished)
         failed = getattr(worker, "failed", None)
@@ -402,8 +445,7 @@ class WorkspacePage(QWidget):
     def _on_stream_failed(self, message: str, text: str) -> None:
         """失败是唯一终态：在这里收尾，不能再被 finished_text 覆盖成「生成完成」。"""
         self._worker = None
-        self.generate_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
+        self._set_busy(False)
         chapter = self._current_chapter
         saved_path = ""
         if text.strip() and chapter is not None and self.window.project_dir:
@@ -412,6 +454,10 @@ class WorkspacePage(QWidget):
         self.status_label.setText(
             f"第 {chapter} 章 · 流式生成失败：{message}"
             + (f"　·　已保留 {words} 字 → {saved_path}" if saved_path else "　·　没有已写内容可保留")
+        )
+        self._notify(
+            "danger", f"第 {chapter} 章流式生成失败", message +
+            (f"\n已写 {words} 字保留到 {saved_path}" if saved_path else "\n没有已写内容"),
         )
         self._issues = []
         self._audited_text = ""
@@ -422,8 +468,7 @@ class WorkspacePage(QWidget):
 
     def _on_stream_finished(self, text: str, stopped: bool) -> None:
         self._worker = None
-        self.generate_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
+        self._set_busy(False)
         chapter = self._current_chapter
         saved_path = ""
         if text.strip() and chapter is not None and self.window.project_dir:
@@ -435,6 +480,12 @@ class WorkspacePage(QWidget):
             + (f" → {saved_path}" if saved_path else "（没有内容可保存）")
             + "　·　要定稿请回章表重跑本章或走引擎 commit"
         )
+        self._notify(
+            "warning" if stopped else "success",
+            f"第 {chapter} 章{prefix}，保留 {words} 字",
+            (f"已写内容：{saved_path}\n" if saved_path else "")
+            + "要定稿请回章表重跑本章，或走引擎 commit（写作台不直接写终稿）",
+        )
         self._issues = []
         self._audited_text = text
         self._populate_issues([])
@@ -444,6 +495,7 @@ class WorkspacePage(QWidget):
             self._worker.request_stop()
             self.status_label.setText("正在停止：保留已写内容…")
             self.stop_btn.setEnabled(False)
+            self._notify("info", "正在停止流式生成", "已写内容会保留到 drafts/NNNN.partial.md")
 
     def shutdown(self) -> None:
         if self._worker is not None and self._worker.isRunning():

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 import sys
 from typing import Any, Dict, List, Tuple
 
@@ -39,7 +40,7 @@ ENGINE_ROLES = ("writer", "reviewer", "extractor", "style_detector", "summarizer
 # (provider key, 展示名)
 PROVIDER_OPTIONS: Dict[str, List[Tuple[str, str]]] = {
     "engine": [
-        ("mock", "Mock（离线演示）"),
+        ("mock", "Mock（仅演示，不生成真实文本）"),
         ("ollama", "Ollama（本地）"),
         ("lmstudio", "LM Studio（本地）"),
         ("vllm", "vLLM（本地）"),
@@ -65,6 +66,60 @@ PROVIDER_OPTIONS: Dict[str, List[Tuple[str, str]]] = {
 }
 
 _LOCAL_PROVIDERS = {"ollama", "lmstudio", "vllm", "hash", "hybrid", "none", "repo", "mock"}
+
+# Provider 说明：设置页下拉框下方常驻显示，避免「选了 Mock 还以为在连真服务」
+PROVIDER_NOTES: Dict[str, str] = {
+    "mock": "仅演示：不调用任何模型，生成的是占位文本（不会产生真实正文）",
+    "ollama": "本地 Ollama：走 /api/chat 与 /api/tags，默认 http://127.0.0.1:11434",
+    "lmstudio": "本地 LM Studio：OpenAI 兼容，地址通常要带 /v1（默认 http://127.0.0.1:1234/v1）",
+    "vllm": "本地 vLLM：OpenAI 兼容，默认 http://127.0.0.1:8000/v1",
+    "openai": "云端 OpenAI 兼容：必须填 api_key 或 api_key_env，正文会发到该服务",
+    "custom": "自定义 OpenAI 兼容地址：本地服务勾「本地模型」即可不填 key",
+    "hash": "离线确定性哈希嵌入：零依赖、可复现，但不是语义模型",
+    "repo": "仓库 embedding_adapters：OpenAI 兼容 / Azure / Ollama / Gemini / SiliconFlow",
+    "none": "不重排：直接用向量相似度",
+    "hybrid": "Hybrid 重排：向量 + 关键词加权，不调用模型",
+}
+
+# 这些 provider 需要联网校验 base_url（mock/hash/none/hybrid 不需要）
+OFFLINE_PROVIDERS = {"mock", "hash", "none", "hybrid"}
+# 云端 provider：必须提供 api_key 或 api_key_env
+CLOUD_PROVIDERS = {"openai"}
+
+
+def provider_note(provider: str) -> str:
+    return PROVIDER_NOTES.get(str(provider or ""), "")
+
+
+def role_needs_network(role: Dict[str, Any]) -> bool:
+    return str((role or {}).get("provider") or "mock") not in OFFLINE_PROVIDERS
+
+
+def validate_role(role: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """按 provider 校验表单字段；返回 [(字段名, 缺什么)]，空列表代表合法。
+
+    只做界面层的前置校验，不访问网络；真正的连通性由「测试连接」验证。
+    """
+    data = normalize_role(role)
+    provider = str(data.get("provider") or "mock")
+    if provider in OFFLINE_PROVIDERS:
+        return []
+    problems: List[Tuple[str, str]] = []
+    base_url = str(data.get("base_url") or "")
+    model = str(data.get("model") or "")
+    if not base_url:
+        problems.append(("base_url", "缺少 base_url"))
+    elif not re.match(r"^https?://", base_url):
+        problems.append(("base_url", "base_url 需要以 http:// 或 https:// 开头"))
+    if not model:
+        problems.append(("model", "缺少 model 名称"))
+    needs_key = provider in CLOUD_PROVIDERS or (
+        provider == "custom" and not data.get("local")
+    )
+    if needs_key and not data.get("api_key") and not data.get("api_key_env"):
+        problems.append(("api_key", "云端 provider 需要 api_key 或 api_key_env"))
+    return problems
+
 
 
 def _default_role(key: str) -> Dict[str, Any]:

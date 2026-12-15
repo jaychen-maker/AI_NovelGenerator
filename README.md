@@ -2,9 +2,13 @@
 
 [中文文档](./README_zh-CN.md) | English
 
-> **Current version: v0.6.3.** The maintained app is the PySide6 desktop client +
+> **Current version: v0.7.0.** The maintained app is the PySide6 desktop client +
 > `ainovel` engine. See **[README_v0.6.md](./README_v0.6.md)** and
 > **[使用说明.md](./使用说明.md)** for the current install, features, and tests.
+> v0.7.0 reworks the settings page (real connection test, model list, validation,
+> Mock demo banner), adds a persistent status banner across the app, and ships
+> `python -m ainovel.selftest` for a 3-chapter end-to-end health check with an
+> HTML report.
 > `main.py` / `ui/` (CustomTkinter) below is historical code: it is not installed
 > by `requirements.txt` and is no longer supported. To experiment anyway, install
 > `requirements-legacy.txt` first.

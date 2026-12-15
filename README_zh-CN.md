@@ -1,7 +1,9 @@
 # 📖 自动小说生成工具
 
-> **当前版本 v0.6.3。** 正在维护的是 PySide6 桌面端 + `ainovel` 引擎，安装、功能与
+> **当前版本 v0.7.0。** 正在维护的是 PySide6 桌面端 + `ainovel` 引擎，安装、功能与
 > 测试命令见 **[README_v0.6.md](./README_v0.6.md)** 与 **[使用说明.md](./使用说明.md)**。
+> v0.7.0 重做设置页（真实测试连接、模型列表、字段校验、Mock 演示提示），新增全局常驻
+> 状态横幅与 `python -m ainovel.selftest` 一键自检（3 章 + 中文 HTML 报告）。
 > 下文 `main.py` / `ui/` 的 CustomTkinter 界面是历史代码，不随 `requirements.txt`
 > 安装、也不再保证可用；确需尝试请先装 `requirements-legacy.txt`。
 

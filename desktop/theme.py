@@ -193,4 +193,56 @@ def _stylesheet(c: Dict[str, str]) -> str:
     QStatusBar {
         color: %(muted)s;
     }
+    QFrame#statusBanner, QFrame#probeResult {
+        background: %(panel_alt)s;
+        border: 1px solid %(border)s;
+        border-left: 4px solid %(accent)s;
+        border-radius: 8px;
+    }
+    QFrame#statusBanner[kind="success"], QFrame#probeResult[kind="success"] {
+        border-left: 4px solid %(good)s;
+    }
+    QFrame#statusBanner[kind="warning"], QFrame#probeResult[kind="warning"] {
+        border-left: 4px solid %(warn)s;
+    }
+    QFrame#statusBanner[kind="danger"], QFrame#probeResult[kind="danger"] {
+        border-left: 4px solid %(bad)s;
+    }
+    QLabel#bannerTitle, QLabel#probeTitle {
+        font-weight: 700;
+    }
+    QLabel#bannerDetail, QLabel#probeDetail {
+        color: %(text)s;
+    }
+    QLabel#bannerFailure {
+        color: %(bad)s;
+    }
+    QTextEdit#bannerDetails, QTextEdit#probeJson {
+        background: %(panel)s;
+        border: 1px solid %(border)s;
+        font-size: 12px;
+    }
+    QPushButton#link {
+        background: transparent;
+        border: none;
+        color: %(accent)s;
+        padding: 2px 6px;
+    }
+    QPushButton#link:hover {
+        text-decoration: underline;
+    }
+    QLineEdit[invalid="true"], QComboBox[invalid="true"] {
+        border: 1px solid %(bad)s;
+    }
+    QLabel#fieldError {
+        color: %(bad)s;
+    }
+    QLabel#demoBanner {
+        background: %(panel_alt)s;
+        border: 1px solid %(border)s;
+        border-left: 4px solid %(warn)s;
+        border-radius: 8px;
+        padding: 8px 12px;
+        font-weight: 600;
+    }
     """ % c

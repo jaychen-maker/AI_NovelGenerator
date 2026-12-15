@@ -82,7 +82,9 @@ def test_settings_save_and_reload(qapp, tmp_path, monkeypatch):
     page = win.settings_page
     assert page.select_role("writer")
     assert page.provider_combo.findData("mock") >= 0
-    assert page.test_connection() is True  # 默认 mock，不会联网
+    # v0.7.0：Mock 是离线演示，测试连接必须明确「无需连接」，不能再假成功
+    assert page.test_connection() is False
+    assert "无需连接" in page.status.text()
     assert page.provider_combo.findData("ollama") >= 0
     page.provider_combo.setCurrentIndex(page.provider_combo.findData("ollama"))
     page.base_url_edit.setText("http://127.0.0.1:11434")

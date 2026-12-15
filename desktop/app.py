@@ -43,6 +43,7 @@ from .pages.settings import SettingsPage
 from .pages.wizard import WizardPage
 from .pages.workspace import WorkspacePage
 from .services import engine_bridge, user_config
+from .widgets import StatusBanner
 
 NAV_ITEMS = (
     ("home", "首页"),
@@ -132,7 +133,20 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(self.pages[key])
 
         root.addWidget(nav_panel)
-        root.addWidget(self.stack, 1)
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+        banner_holder = QWidget()
+        banner_layout = QVBoxLayout(banner_holder)
+        banner_layout.setContentsMargins(24, 16, 24, 0)
+        banner_layout.setSpacing(0)
+        self.banner = StatusBanner()
+        banner_layout.addWidget(self.banner)
+        right_layout.addWidget(banner_holder)
+        right_layout.addWidget(self.stack, 1)
+        root.addWidget(right, 1)
         self.setCentralWidget(central)
 
         self.chapters_page: ChaptersPage = self.pages["chapters"]  # type: ignore[assignment]
@@ -249,6 +263,7 @@ class MainWindow(QMainWindow):
             ("打开项目…", "项目", self.open_project_dialog),
             ("新建 demo 项目", "项目", self.create_demo_project),
             ("继续下一章", "写作", self.run_next_chapter),
+            ("运行自检（3 章）", "设置", self.settings_page.run_selftest),
             ("切换深 / 浅色", "外观", self.toggle_theme),
         ])
         return commands

@@ -13,8 +13,6 @@
 from __future__ import annotations
 
 import os
-import urllib.error
-import urllib.request
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from PySide6.QtCore import QThread, Signal
@@ -22,6 +20,7 @@ from PySide6.QtCore import QThread, Signal
 from ainovel import api
 from ainovel.domain import LLMRequest
 from ainovel.errors import LLMError
+from ainovel.llm import probe
 from ainovel.llm.cost import compute_cost
 from ainovel.llm.providers import build_provider
 from ainovel.llm.roles import default_style_profile
@@ -255,31 +254,58 @@ def recap_blocks(project_dir: str) -> Dict[str, Any]:
 
 
 def test_connection(role: Dict[str, Any]) -> Tuple[bool, str]:
-    """测试 OpenAI 兼容服务的 /models；mock/hash/none 等本地实现直接通过。"""
-    provider = str((role or {}).get("provider") or "mock")
-    if provider in ("mock", "hash", "none", "hybrid", "repo"):
-        return True, f"{provider} 为本地实现，无需联网"
-    base_url = str((role or {}).get("base_url") or "").strip()
-    if not base_url:
-        return False, "缺少 base_url"
-    if provider == "ollama" and "/v1" not in base_url.rstrip("/"):
-        url = base_url.rstrip("/") + "/api/tags"
-    else:
-        url = base_url.rstrip("/") + "/models"
-    headers = {"Accept": "application/json"}
-    api_key = str((role or {}).get("api_key") or "").strip()
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    request = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(request, timeout=4) as response:
-            body = response.read(300).decode("utf-8", errors="replace")
-            return True, f"HTTP {response.status} · {url} · {body[:120]}"
-    except urllib.error.HTTPError as error:
-        body = error.read(200).decode("utf-8", errors="replace")
-        return False, f"HTTP {error.code} · {url} · {body[:120]}"
-    except Exception as error:
-        return False, f"{type(error).__name__}: {error}（{url}）"
+    """真实发一次最小对话请求；mock 等离线实现返回 False +「无需连接」。"""
+    result = probe_chat(role)
+    if result.get("skipped"):
+        return False, str(result.get("message") or "Mock 模式无需连接")
+    if result.get("ok"):
+        return True, (
+            f"HTTP {result.get('http_status')} · {result.get('model')} · "
+            f"{result.get('latency_ms')} ms · 返回「{result.get('content')}」"
+        )
+    bits = [str(result.get("error_type") or "error")]
+    if result.get("http_status"):
+        bits.append(f"HTTP {result.get('http_status')}")
+    bits.append(str(result.get("message") or ""))
+    if result.get("hint"):
+        bits.append(f"排查：{result.get('hint')}")
+    return False, " · ".join(bit for bit in bits if bit)
+
+
+def probe_chat(role: Dict[str, Any]) -> Dict[str, Any]:
+    """按角色配置发一次最小对话请求（max_tokens=8，「只回复 ok」）。"""
+    data = dict(role or {})
+    return probe.probe_chat(
+        base_url=str(data.get("base_url") or ""),
+        model=str(data.get("model") or ""),
+        api_key=str(data.get("api_key") or ""),
+        api_key_env=str(data.get("api_key_env") or ""),
+        provider=str(data.get("provider") or "mock"),
+        timeout=float(data.get("timeout") or 30),
+    )
+
+
+def list_models(role: Dict[str, Any]) -> Dict[str, Any]:
+    data = dict(role or {})
+    return probe.list_models(
+        base_url=str(data.get("base_url") or ""),
+        api_key=str(data.get("api_key") or ""),
+        api_key_env=str(data.get("api_key_env") or ""),
+        provider=str(data.get("provider") or "mock"),
+        timeout=8.0,
+    )
+
+
+def test_embedding(role: Dict[str, Any]) -> Dict[str, Any]:
+    data = dict(role or {})
+    return probe.probe_embedding(
+        base_url=str(data.get("base_url") or ""),
+        model=str(data.get("model") or ""),
+        api_key=str(data.get("api_key") or ""),
+        api_key_env=str(data.get("api_key_env") or ""),
+        provider=str(data.get("provider") or "hash"),
+        timeout=float(data.get("timeout") or 30),
+    )
 
 
 
@@ -591,3 +617,72 @@ class RunChaptersWorker(QThread):
             "committed": committed,
             "total": len(self.chapters),
         })
+
+
+# --------------------------------------------------------------------------- 一键自检
+
+
+class SelfTestWorker(QThread):
+    """用当前保存的配置跑一次自检（3 章），完成后打包 zip。"""
+
+    progress = Signal(str)
+    done = Signal(dict)
+
+    def __init__(self, project_dir: str, out_dir: str, *, writer: Dict[str, Any],
+                 embedding: Optional[Dict[str, Any]] = None, chapters: int = 3,
+                 parent=None) -> None:
+        super().__init__(parent)
+        self.project_dir = project_dir
+        self.out_dir = out_dir
+        self.writer = dict(writer or {})
+        self.embedding = dict(embedding or {})
+        self.chapters = int(chapters)
+
+    def _embed_config(self) -> Optional[Dict[str, Any]]:
+        provider = str(self.embedding.get("provider") or "")
+        if provider in ("", "hash", "mock", "none", "hybrid"):
+            return None
+        if not str(self.embedding.get("model") or "").strip():
+            return None
+        return {
+            "provider": provider,
+            "base_url": str(self.embedding.get("base_url") or ""),
+            "model": str(self.embedding.get("model") or ""),
+            "api_key": str(self.embedding.get("api_key") or ""),
+            "api_key_env": str(self.embedding.get("api_key_env") or ""),
+        }
+
+    def run(self) -> None:  # QThread 入口
+        from ainovel.selftest import run_selftest, zip_report
+
+        writer = self.writer
+        try:
+            result = run_selftest(
+                self.project_dir,
+                base_url=str(writer.get("base_url") or ""),
+                model=str(writer.get("model") or ""),
+                api_key=str(writer.get("api_key") or ""),
+                api_key_env=str(writer.get("api_key_env") or ""),
+                provider=str(writer.get("provider") or ""),
+                chapters=self.chapters,
+                out_dir=self.out_dir,
+                timeout=float(writer.get("timeout") or 180),
+                embed=self._embed_config(),
+                on_event=self.progress.emit,
+            )
+        except Exception as error:  # 自检本身失败也要留下可展示的结论
+            result = {
+                "ok": False,
+                "out_dir": self.out_dir,
+                "failure": {"category": "pipeline",
+                            "message": f"{type(error).__name__}: {error}",
+                            "hint": "自检入口就失败了：先确认项目目录可写、依赖完整"},
+                "paths": {},
+                "totals": {},
+            }
+        try:
+            result["zip_path"] = zip_report(self.out_dir)
+        except Exception as error:
+            result["zip_path"] = ""
+            result.setdefault("zip_error", f"{type(error).__name__}: {error}")
+        self.done.emit(result)
