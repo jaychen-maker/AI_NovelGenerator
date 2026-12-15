@@ -1,0 +1,16 @@
+# 旧版 CustomTkinter 界面（main.py / ui/）的历史依赖。
+# 不随核心依赖安装，也不再保证兼容；请优先使用 python -m desktop。
+# 安装：python -m pip install -r requirements-legacy.txt
+customtkinter==5.2.2
+langchain==0.3.27
+langchain-community==0.3.29
+langchain-openai==0.3.32
+langchain-chroma==0.2.5
+openai==1.106.1
+google-generativeai==0.8.5
+azure-ai-inference==1.0.0b9
+nltk==3.9.1
+numpy==2.3.2
+scikit-learn==1.7.1
+requests>=2.31,<3
+chromadb==1.0.20

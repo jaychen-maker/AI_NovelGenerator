@@ -1,9 +1,9 @@
 # 📖 自动小说生成工具
 
-> **当前版本 v0.6.1。** 正在维护的是 PySide6 桌面端 + `ainovel` 引擎，安装、功能与
+> **当前版本 v0.6.2。** 正在维护的是 PySide6 桌面端 + `ainovel` 引擎，安装、功能与
 > 测试命令见 **[README_v0.6.md](./README_v0.6.md)** 与 **[使用说明.md](./使用说明.md)**。
-> 下文 `main.py` / `ui/` 的 CustomTkinter 界面是旧版入口，`requirements.txt`
-> 已不再安装它的依赖。
+> 下文 `main.py` / `ui/` 的 CustomTkinter 界面是历史代码，不随 `requirements.txt`
+> 安装、也不再保证可用；确需尝试请先装 `requirements-legacy.txt`。
 
 >- ~~当前没有什么精力维护该项目，本身该项目并无任何收益，以及临近毕业，有很多内容要忙，如果后面有时间的话，再考虑基于更新的技术去重构吧。——2025/9/24~~
 >
@@ -77,7 +77,8 @@
      python -m desktop
      ```
    - 旧版 `python main.py` 仍需额外安装 `customtkinter` 等旧依赖，不再随
-     `requirements.txt` 提供；建议直接使用上面的桌面端。
+     `requirements.txt` 提供；确需尝试请先执行
+     `pip install -r requirements-legacy.txt`，并建议优先使用上面的桌面端。
 
 >如果缺失部分依赖，后续**手动执行**
 >```bash

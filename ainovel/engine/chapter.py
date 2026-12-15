@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..context.assembler import build_context
 from ..domain import AuditReport, ChapterResult, ContextPack, Issue, LLMRequest
 from ..errors import (
+    BibleDegradedError,
     InvalidJSONError,
     LLMError,
     PolicyBlockedError,
@@ -129,6 +130,12 @@ class ChapterRunner:
         calls_before = len(self.router.calls)
         degraded: List[str] = []
 
+        # 0) 账本必须可读：损坏时显式降级并阻断，绝不带着空人物表去抽取/写增量
+        ledger_error = self._ledger_load_error()
+        if ledger_error:
+            return self._block_commit(chapter, state, started, ledger_error, degraded,
+                                      calls_before=calls_before)
+
         # 1) context
         pack, ctx_hash = self._ensure_context(chapter, plan_row, guidance, word_target, degraded)
         self._mark(state, "context", ctx_hash)
@@ -187,6 +194,39 @@ class ChapterRunner:
         result = self._commit(chapter, text, report, plan_row, draft_hash, state, started, calls_before,
                               revisions, degraded)
         return result
+
+    # ------------------------------------------------------------------ 账本保护
+    def _ledger_load_error(self) -> str:
+        """设定库/账本任一文件读取失败时返回原因；正常返回空串。"""
+        try:
+            if not bible.bible_exists(self.store.root):
+                return ""
+            bible.load_bible_docs(self.store.root)
+        except BibleDegradedError as error:
+            return str(error)
+        except Exception as error:  # 账本适配层其它读取异常也按降级处理
+            return f"{type(error).__name__}: {error}"
+        return ""
+
+    def _block_commit(self, chapter: int, state: Dict[str, Any], started: float, reason: str,
+                      degraded: List[str], *, calls_before: Optional[int] = None) -> ChapterResult:
+        """显式 degraded：不写终稿、不写 delta，留下 patch_incomplete 供界面/CLI 判断。"""
+        degraded.append(f"bible_degraded：{reason}")
+        state["status"] = "degraded"
+        state.setdefault("steps", {})["commit"] = {
+            "blocked": "bible_degraded",
+            "patch_incomplete": True,
+            "extract_source": "blocked",
+            "reason": reason[:500],
+            "at": now_iso(),
+        }
+        self._save_state(chapter, state)
+        if self.journal:
+            self.journal.append("chapter_blocked", chapter=chapter,
+                                reason=reason[:500], patch_incomplete=True)
+        return self._result(chapter, state, started, calls_before=calls_before,
+                            committed=False, degraded=degraded,
+                            message=f"设定库/账本加载失败，已阻断提交：{reason}")
 
     # ------------------------------------------------------------------ 步骤
     def _ensure_context(self, chapter: int, plan_row: Dict[str, Any], guidance: str,
@@ -498,6 +538,13 @@ class ChapterRunner:
                 revisions: int, degraded: List[str]) -> ChapterResult:
         store = self.store
         final_path = store.paths.final_md(chapter)
+
+        # 提交前再查一次：长任务期间设定库可能被外部改坏
+        ledger_error = self._ledger_load_error()
+        if ledger_error:
+            return self._block_commit(chapter, state, started, ledger_error, degraded,
+                                      calls_before=calls_before)
+
         if os.path.exists(final_path) and read_text(final_path).strip():
             state["status"] = "committed"
             state["steps"]["commit"] = {"hash": draft_hash, "at": now_iso(), "duplicate": True}
@@ -698,6 +745,7 @@ class ChapterRunner:
                 degraded: Optional[List[str]] = None, message: str = "") -> ChapterResult:
         cost, tokens = self._consume_calls(calls_before or 0)
         fresh = self.store.chapter_state(chapter)
+        commit_step = (state.get("steps") or {}).get("commit") or {}
         return ChapterResult(
             chapter=chapter,
             status=str(state.get("status") or "pending"),
@@ -707,6 +755,7 @@ class ChapterRunner:
             plan_path=self.store.paths.plan_json(chapter) if os.path.exists(self.store.paths.plan_json(chapter)) else "",
             issues=issues,
             revisions=revisions,
+            patch_incomplete=bool(commit_step.get("patch_incomplete")),
             committed=committed,
             duplicate_commit=duplicate,
             policy_local=bool(fresh.get("policy_local") or state.get("policy_local")),

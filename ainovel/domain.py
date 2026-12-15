@@ -190,6 +190,7 @@ class ChapterResult:
     plan_path: str = ""
     issues: int = 0
     revisions: int = 0
+    patch_incomplete: bool = False
     committed: bool = False
     duplicate_commit: bool = False
     policy_local: bool = False

@@ -2,11 +2,12 @@
 
 [中文文档](./README_zh-CN.md) | English
 
-> **Current version: v0.6.1.** The maintained app is the PySide6 desktop client +
+> **Current version: v0.6.2.** The maintained app is the PySide6 desktop client +
 > `ainovel` engine. See **[README_v0.6.md](./README_v0.6.md)** and
 > **[使用说明.md](./使用说明.md)** for the current install, features, and tests.
-> `main.py` / `ui/` (CustomTkinter) below is the legacy interface and is no longer
-> installed by `requirements.txt`.
+> `main.py` / `ui/` (CustomTkinter) below is historical code: it is not installed
+> by `requirements.txt` and is no longer supported. To experiment anyway, install
+> `requirements-legacy.txt` first.
 
 > ~~Currently I don't have much energy to maintain this project. The project brings no revenue, and with graduation approaching I have many other priorities. If time permits in the future I may consider a refactor using newer technologies. — 2025/09/24~~
 >
@@ -80,7 +81,8 @@ Ensure the environment meets the following requirements:
        python -m desktop
        ```
     - The legacy `python main.py` still needs extra packages (e.g. `customtkinter`)
-      that are no longer part of `requirements.txt`; prefer the desktop client.
+      that are no longer part of `requirements.txt`; install
+      `requirements-legacy.txt` to experiment, and prefer the desktop client.
 
 If some dependencies are still missing, manually run:
 ```bash

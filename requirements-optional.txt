@@ -1,3 +1,5 @@
 # 可选依赖：语义检索（Chroma 持久化后端）。
+# 先包含核心依赖，因此单独安装本文件也能正常调用嵌入（OpenAI / LM Studio / Ollama）。
 # 不装也能写作：检索会自动降级为本地向量库 + 关键词，界面会显示降级原因。
+-r requirements.txt
 chromadb==1.0.20

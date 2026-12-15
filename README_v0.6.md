@@ -1,7 +1,8 @@
-# ainovel v0.6.1 —— 版本历史 / 可编辑写作台 / LLM 评审 / 真实流式
+# ainovel v0.6.2 —— 版本历史 / 可编辑写作台 / LLM 评审 / 真实流式
 
 v0.6 补齐 v0.5 留下的四块核心能力，让「写—改—对比—恢复」成为完整闭环；
-v0.6.1 是验收修复版，不新增功能，只修数据安全、流式终态、依赖体积与文档。
+v0.6.1 修数据安全、流式终态、依赖体积与文档；
+v0.6.2 修嵌入依赖回归与账本损坏未阻断提交。
 
 - 左侧导航 9 项全部可用：首页、向导、设定库、章表、写作台、前情回顾、体检中心、
   **版本历史（v0.6 新增）**、设置；
@@ -23,6 +24,22 @@ v0.6.1 是验收修复版，不新增功能，只修数据安全、流式终态�
 
 ---
 
+## v0.6.2 修复（复验清单）
+
+- **嵌入不再依赖 langchain_openai**：`embedding_adapters.py` 改用 `requests` 直连
+  OpenAI 兼容 `/embeddings`、Azure OpenAI 与 Ollama 原生 `/api/embeddings`
+  （新版服务自动回退 `/api/embed`）；`requests` 进入核心依赖，Ollama / LM Studio /
+  云端嵌入在核心安装下即可用，失败会报原因而不是静默返回空向量；
+- **账本损坏阻断提交**：`run` 开始与 `commit` 前都校验设定库；`characters.json`
+  等损坏时返回 `status=degraded`、`committed=False`、`patch_incomplete=True`，
+  不写终稿、不写空 delta；`api.run` 遇 degraded 停止批量；恢复备份后可继续；
+- **旧界面明确为历史代码**：新增 `requirements-legacy.txt`，README 标注
+  CustomTkinter 界面不随核心安装；`python main.py` 缺依赖时打印改用
+  `python -m desktop` 的提示；
+- **体积按实测修正**：核心安装（PySide6 + requests）实测约 706 MB。
+
+---
+
 ## v0.6.1 修复（验收清单，不新增功能）
 
 - **真实流式单终态**：`RealStreamWorker` 成功/停止只发 `finished_text`，异常只发
@@ -32,7 +49,7 @@ v0.6.1 是验收修复版，不新增功能，只修数据安全、流式终态�
   不再把空结构当正常数据；保存前比对磁盘条目数，现有文件非空而内存为空/加载失败
   时拒绝覆盖，并先备份到 `story_bible/backup/<时间戳>/`；每次成功保存还会更新
   `story_bible/backup/last-good/`，损坏后可用 `restore_last_good()` 或手动复制恢复；
-- **依赖拆分**：`requirements.txt` 只留核心（PySide6，安装后约 650 MB）；
+- **依赖拆分**：`requirements.txt` 只留核心（PySide6 + requests，实测安装后约 706 MB）；
   `requirements-optional.txt` 放 chromadb（约 200 MB，按需）；
   `requirements-dev.txt` 供测试；不再安装项目从未 import 的 torch / CUDA（约 5.8 GB）；
 - **检索降级进界面**：检索降级原因写入 `ChapterResult.degraded`，章表状态栏直接显示，
@@ -157,6 +174,14 @@ v0.6.1 回归用例：
 - `import novel_generator` / `import main` 不在 CWD 生成 `app.log` / `config.json`；
 - `AINOVEL_FSYNC` 开关与写盘耗时统计。
 
+v0.6.2 回归用例：
+
+- 本地 mock HTTP 服务验证 OpenAI / LM Studio / Ollama 三种嵌入调用（含 Azure 头与乱序 index）；
+- `characters.json` 损坏 → `status=degraded`、`committed=False`、`patch_incomplete=True`，
+  不写终稿/delta；恢复 `last-good` 后可继续提交；
+- `python main.py` 缺依赖时退出码 2 并打印 `python -m desktop` 与 `requirements-legacy.txt`；
+- 核心依赖包含 requests、文档体积为实测 706 MB、版本号 0.6.2。
+
 全部测试离线运行，只使用 mock provider 与假 HTTP 响应，不访问真实 API。
 
 ---
@@ -185,5 +210,12 @@ python3 -m desktop
 ```
 
 macOS 作者可直接双击 `启动.command`，步骤见 [使用说明.md](使用说明.md)。
-旧 CustomTkinter 界面（`main.py` / `ui/`）仍在仓库中，但 v0.1 起的生成与桌面能力都在
-`ainovel/` + `desktop/`；两者互不影响。
+旧 CustomTkinter 界面（`main.py` / `ui/`）保留为历史代码，不随核心依赖安装，
+也不再保证兼容；如需尝试：
+
+```bash
+python -m pip install -r requirements-legacy.txt
+python main.py
+```
+
+日常使用请走 `ainovel/` + `desktop/`。

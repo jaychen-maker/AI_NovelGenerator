@@ -174,8 +174,8 @@ def run(
             break
         report.chapters.append(result)
         report.cost_usd += result.cost_usd
-        if result.status == "needs_review":
-            report.stopped_reason = f"chapter {chapter}: needs_review"
+        if result.status in ("needs_review", "degraded"):
+            report.stopped_reason = f"chapter {chapter}: {result.status}"
             break
     report.elapsed_ms = int((time.monotonic() - started) * 1000)
     journal.append("run_finished", chapters=targets, cost_usd=round(report.cost_usd, 8),

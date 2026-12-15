@@ -27,6 +27,7 @@ STATUS_LABELS = {
     "drafted": "草稿",
     "planned": "已规划",
     "needs_review": "待人工确认",
+    "degraded": "账本降级",
     "pending": "待写",
 }
 

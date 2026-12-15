@@ -47,7 +47,7 @@ source .venv/bin/activate || {
 
 python -m pip install --upgrade pip >/dev/null 2>&1 || true
 
-echo "安装核心依赖（PySide6，安装后约 650 MB）..."
+echo "安装核心依赖（PySide6 + requests，实测安装后约 706 MB）..."
 if ! python -m pip install -r requirements.txt; then
   echo "核心依赖安装失败，尝试国内镜像..."
   if ! python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt; then

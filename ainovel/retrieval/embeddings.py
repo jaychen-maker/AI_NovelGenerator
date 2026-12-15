@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """嵌入适配：优先复用仓库根目录的 embedding_adapters.py；失败时用离线哈希嵌入。
 
-为什么按文件路径加载：`import embedding_adapters` 会在模块顶层 import
-langchain_openai，进而牵出整个 GUI/配置依赖；ainovel 必须能只靠标准库运行。
-所以这里用 importlib 按路径加载，加载失败（缺 langchain/requests）就降级：
+为什么按文件路径加载：`import embedding_adapters` 会牵出仓库根目录的旧 GUI
+依赖；ainovel 必须能只靠核心依赖运行。所以这里用 importlib 按路径加载，
+加载失败（缺 requests）就降级：
 
 1. provider="repo"：调用仓库的 create_embedding_adapter（OpenAI/Azure/Ollama/
    LM Studio/Gemini/SiliconFlow 六种接口）；
