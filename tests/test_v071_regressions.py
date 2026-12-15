@@ -241,18 +241,22 @@ def test_dedupe_paragraphs_removes_repeats():
 
 
 def test_engine_revision_dedupes_and_keeps_quotes(project_dir):
+    """验收 1：3B 风格短输出 + 重复段 + 坏引号，跑完整 3 章。"""
     store = ProjectStore(project_dir)
     provider = MockProvider("mock", draft_text=DRAFT_3B, overrides={"revise": BAD_REVISE})
     runner, _provider, _router = make_runner(store, provider=provider)
-    result = runner.run(1)
+    results = [runner.run(chapter) for chapter in (1, 2, 3)]
 
-    assert result.committed is True
-    text = open(os.path.join(project_dir, "chapters", "0001.md"), encoding="utf-8").read()
-    paragraphs = [block.strip() for block in text.split("\n\n") if block.strip()]
-    assert len(paragraphs) == len({paragraph for paragraph in paragraphs}), "终稿不能有重复段"
-    assert quotes_balanced(text) is True
-    assert any("duplicate_paragraphs_removed" in note for note in result.degraded)
-    assert any("unbalanced_quotes" in note for note in result.degraded)
+    assert all(result.committed for result in results)
+    for chapter in (1, 2, 3):
+        text = open(os.path.join(project_dir, "chapters", f"{chapter:04d}.md"),
+                    encoding="utf-8").read()
+        paragraphs = [block.strip() for block in text.split("\n\n") if block.strip()]
+        assert len(paragraphs) == len(set(paragraphs)), f"第 {chapter} 章终稿有重复段"
+        assert quotes_balanced(text) is True, f"第 {chapter} 章引号不成对"
+    degraded = " ".join(note for result in results for note in result.degraded)
+    assert "duplicate_paragraphs_removed" in degraded
+    assert "unbalanced_quotes" in degraded
 
 
 # --------------------------------------------------------------------------- 5. 抽取兜底
