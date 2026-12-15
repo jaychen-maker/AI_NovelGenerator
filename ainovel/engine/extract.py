@@ -1,19 +1,22 @@
 # ainovel/engine/extract.py
 # -*- coding: utf-8 -*-
-"""commit 时的增量抽取（v0.2）：LLM 抽取 + JSON schema 校验 + 重试 + 确定性回退。
+"""commit 时的增量抽取（v0.7.1）：LLM 抽取 + schema 校验 + 重试 + 本地修复 + 确定性回退。
 
 安全底线：任何一步失败都不写坏账本。
 - LLM 输出先过本模块的 schema 校验（比 story_bible.validate_delta 更严：
   人物 id 必须存在、状态字段必须在白名单、伏笔 id 必须存在、L0 摘要必须非空）；
 - 校验失败重试一次（把错误原因反馈给模型）；
-- 再失败回退到「由章表确定性生成」的最小增量，并标记 source=fallback；
-- 回退增量仍要过 story_bible.validate_delta，仍失败就整章不写增量（patch_incomplete）。
+- 仍失败先做一次本地修复（提取 JSON、补结构性必填字段、丢弃非法条目），
+  修复后仍不合规才回退到「由章表确定性生成」的最小增量，并标记 source=fallback；
+- 回退增量按章表把 plant/advance/payoff 落账，participants 取本章 cast，
+  同时置 patch_incomplete=true，绝不静默写空 delta；
+- 回退增量仍要过 story_bible.validate_delta，仍失败就整章不写增量。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..errors import LLMError, PolicyBlockedError
 from ..prompts import templates
@@ -167,7 +170,113 @@ def validate_extraction(data: Dict[str, Any], *, chapter: int,
     return problems
 
 
-def normalize_delta(data: Dict[str, Any], chapter: int) -> Dict[str, Any]:
+def repair_extraction(data: Any, *, chapter: int,
+                      projection: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """对 schema 不合规的抽取结果做一次本地修复。
+
+    只补结构性字段（章节号、数组类型、evidence 占位）与丢弃非法条目；
+    l0.summary 这类需要内容判断的字段不编造，缺失即视为无法修复（交给确定性回退）。
+    """
+    if not isinstance(data, dict):
+        return None, ["顶层不是 JSON 对象"]
+    notes: List[str] = []
+    fixed = dict(data)
+    if fixed.get("chapter") != chapter:
+        fixed["chapter"] = chapter
+        notes.append("chapter_fixed")
+
+    for key in ("events", "state_changes", "relation_changes", "new_entities", "world_claims"):
+        if key in fixed and not isinstance(fixed.get(key), list):
+            fixed[key] = []
+            notes.append(f"{key}_coerced")
+
+    chars = _character_ids(projection)
+    new_ids = {str(item.get("id")) for item in (fixed.get("new_entities") or [])
+               if isinstance(item, dict) and item.get("id")}
+
+    events: List[Dict[str, Any]] = []
+    for event in fixed.get("events") or []:
+        if not isinstance(event, dict) or not str(event.get("summary") or "").strip():
+            notes.append("event_dropped")
+            continue
+        participants = event.get("participants")
+        if participants is not None and not isinstance(participants, list):
+            participants = []
+            notes.append("participants_coerced")
+        events.append({**event, "summary": str(event["summary"]).strip(),
+                       **({"participants": participants} if participants is not None else {})})
+    fixed["events"] = events
+
+    changes: List[Dict[str, Any]] = []
+    for change in fixed.get("state_changes") or []:
+        if not isinstance(change, dict):
+            notes.append("state_change_dropped")
+            continue
+        char = str(change.get("char") or "")
+        field_name = str(change.get("field") or "")
+        if (char not in chars and char not in new_ids) or field_name not in ALLOWED_STATE_FIELDS \
+                or "to" not in change:
+            notes.append("state_change_dropped")
+            continue
+        if not str(change.get("evidence") or "").strip():
+            change = {**change, "evidence": "（模型未给出证据，按正文回填）"}
+            notes.append("evidence_filled")
+        changes.append(change)
+    fixed["state_changes"] = changes
+
+    if "relation_changes" in fixed:
+        fixed["relation_changes"] = [
+            item for item in fixed.get("relation_changes") or []
+            if isinstance(item, dict) and item.get("from") and item.get("to")
+        ]
+
+    fixed["new_entities"] = [
+        item for item in fixed.get("new_entities") or []
+        if isinstance(item, dict) and str(item.get("name") or "").strip()
+    ]
+
+    threads = fixed.get("threads")
+    if threads is not None and not isinstance(threads, dict):
+        threads = {}
+        notes.append("threads_coerced")
+    threads = threads or {}
+    thread_ids = set((projection.get("threads") or {}).keys())
+    opened: List[Dict[str, Any]] = []
+    for item in threads.get("opened") or []:
+        if isinstance(item, str) and item:
+            opened.append({"id": item, "title": item})
+        elif isinstance(item, dict) and item.get("id"):
+            opened.append({"title": str(item.get("title") or item["id"]), **item})
+        else:
+            notes.append("thread_opened_dropped")
+    opened_ids = {str(item.get("id")) for item in opened}
+    normalized_threads: Dict[str, Any] = {"opened": opened, "advanced": [], "closed": []}
+    for key in ("advanced", "closed"):
+        rows: List[Dict[str, Any]] = []
+        for item in threads.get(key) or []:
+            thread_id = str((item.get("id") if isinstance(item, dict) else item) or "")
+            if not thread_id or (thread_id not in thread_ids and thread_id not in opened_ids):
+                notes.append(f"thread_{key}_dropped")
+                continue
+            row = dict(item) if isinstance(item, dict) else {"id": thread_id}
+            if not str(row.get("evidence") or "").strip():
+                row["evidence"] = "（模型未给出证据，按章表回填）"
+                notes.append("thread_evidence_filled")
+            rows.append(row)
+        normalized_threads[key] = rows
+    fixed["threads"] = normalized_threads
+
+    l0 = fixed.get("l0")
+    if not isinstance(l0, dict) or not str(l0.get("summary") or "").strip():
+        return None, notes + ["l0_summary_missing"]
+    if not isinstance(l0.get("events", []), list):
+        l0 = {**l0, "events": []}
+        notes.append("l0_events_coerced")
+    fixed["l0"] = l0
+    return fixed, notes
+
+
+def normalize_delta(data: Dict[str, Any], chapter: int, *, source: str = "llm") -> Dict[str, Any]:
     payload = {key: data.get(key) for key in (
         "events", "state_changes", "relation_changes", "new_entities", "threads", "world_claims",
     ) if key in data}
@@ -178,7 +287,7 @@ def normalize_delta(data: Dict[str, Any], chapter: int) -> Dict[str, Any]:
     payload.setdefault("new_entities", [])
     payload.setdefault("threads", {"opened": [], "advanced": [], "closed": []})
     payload.setdefault("world_claims", [])
-    payload["source"] = "llm"
+    payload["source"] = source
     return payload
 
 
@@ -194,7 +303,11 @@ def fallback_l0(chapter: int, plan_row: Dict[str, Any], *, reason: str = "") -> 
 
 def deterministic_delta(chapter: int, plan_row: Dict[str, Any],
                         projection: Dict[str, Any], *, reason: str = "") -> Dict[str, Any]:
-    """由章表与投影生成最小但合法的增量（绝不编造正文里没有的新事实）。"""
+    """由章表与投影生成最小但合法的增量（绝不编造正文里没有的新事实）。
+
+    v0.7.1：participants 取本章 cast；伏笔按章表 foreshadow_ops 的
+    plant / advance / payoff 落账，抽取失败也不会留下空人物与全 open 的伏笔。
+    """
     chars = _character_ids(projection)
     cast = plan_row.get("characters_involved") or plan_row.get("cast") or []
     participants: List[str] = []
@@ -216,13 +329,38 @@ def deterministic_delta(chapter: int, plan_row: Dict[str, Any],
     ]
 
     thread_ids = set((projection.get("threads") or {}).keys())
+    opened: List[Dict[str, Any]] = []
     advanced: List[Dict[str, Any]] = []
-    for op in plan_row.get("foreshadow_ops") or []:
-        if not isinstance(op, dict):
-            continue
-        thread_id = str(op.get("id") or "")
-        if thread_id in thread_ids and op.get("op") in ("advance", "payoff", "close"):
-            advanced.append({"id": thread_id, "evidence": f"第{chapter}章推进"})
+    closed: List[Dict[str, Any]] = []
+    ops = [op for op in (plan_row.get("foreshadow_ops") or []) if isinstance(op, dict)]
+    if not ops and str(plan_row.get("hook") or "").strip():
+        # 章表没给伏笔安排时，用本章 hook 落一条可追踪的伏笔，避免全空
+        ops = [{"id": f"T-{chapter:03d}", "op": "plant", "title": str(plan_row["hook"])[:24]}]
+    for index, op in enumerate(ops):
+        thread_id = str(op.get("id") or f"T-{chapter:03d}-{index + 1}")
+        action = str(op.get("op") or "plant")
+        title = str(op.get("title") or op.get("detail") or plan_row.get("hook")
+                    or plan_row.get("title") or f"第{chapter}章线索")[:40]
+        if action == "plant":
+            if thread_id in thread_ids or any(item["id"] == thread_id for item in opened):
+                advanced.append({"id": thread_id, "evidence": f"第{chapter}章延续"})
+            else:
+                opened.append({"id": thread_id, "title": title, "kind": "foreshadow",
+                               "detail": str(op.get("detail") or ""),
+                               "due": [chapter + 2, chapter + 4]})
+        elif action == "advance":
+            if thread_id in thread_ids:
+                advanced.append({"id": thread_id, "evidence": f"第{chapter}章推进"})
+            else:
+                opened.append({"id": thread_id, "title": title, "kind": "foreshadow",
+                               "detail": "", "due": [chapter + 2, chapter + 4]})
+        elif action in ("payoff", "close", "closed"):
+            if thread_id in thread_ids:
+                closed.append({"id": thread_id, "evidence": f"第{chapter}章回收",
+                               "payoff_chapter": chapter})
+            else:
+                opened.append({"id": thread_id, "title": title, "kind": "foreshadow",
+                               "detail": "", "due": [None, None]})
 
     goal = plan_row.get("goal") or plan_row.get("title") or "推进主线"
     turn = plan_row.get("turn") or ""
@@ -236,7 +374,7 @@ def deterministic_delta(chapter: int, plan_row: Dict[str, Any],
         "state_changes": state_changes,
         "relation_changes": [],
         "new_entities": [],
-        "threads": {"opened": [], "advanced": advanced, "closed": []},
+        "threads": {"opened": opened, "advanced": advanced, "closed": closed},
         "world_claims": [],
         "source": "fallback",
         "fallback_reason": reason,
@@ -263,6 +401,7 @@ class DeltaExtractor:
             "threads": threads,
         }
 
+        last_data: Optional[Dict[str, Any]] = None
         for attempt in range(1, self.retries + 2):
             outcome.attempts = attempt
             user = templates.extract_prompt(chapter, text, characters, threads)
@@ -285,6 +424,7 @@ class DeltaExtractor:
                 outcome.errors.append("invalid_json")
                 outcome.degraded.append("extract_invalid_json")
                 continue
+            last_data = data
             problems = validate_extraction(data, chapter=chapter, projection=projection)
             if problems:
                 outcome.errors.append("schema:" + "；".join(problems[:6]))
@@ -302,6 +442,23 @@ class DeltaExtractor:
             outcome.source = "llm"
             return outcome
 
+        # v0.7.1：重试仍不合规时，先做一次本地修复（补结构性字段、丢弃非法条目）
+        if last_data is not None:
+            repaired, notes = repair_extraction(last_data, chapter=chapter, projection=projection)
+            if repaired is not None:
+                problems = validate_extraction(repaired, chapter=chapter, projection=projection)
+                if not problems:
+                    delta = normalize_delta(repaired, chapter, source="llm_repaired")
+                    ledger_errors = [i for i in bible.validate_delta(delta) if i.get("level") == "ERROR"]
+                    if not ledger_errors:
+                        outcome.delta = delta
+                        outcome.l0 = repaired.get("l0")
+                        outcome.source = "llm_repaired"
+                        outcome.degraded.append("extract_repaired:" + "；".join(notes[:4]))
+                        return outcome
+            else:
+                outcome.degraded.append("extract_repair_failed:" + "；".join(notes[:3]))
+
         reason = outcome.errors[-1] if outcome.errors else "unknown"
         delta = deterministic_delta(chapter, plan_row, projection, reason=reason)
         ledger_errors = [i for i in bible.validate_delta(delta) if i.get("level") == "ERROR"]
@@ -316,4 +473,6 @@ class DeltaExtractor:
         outcome.delta = delta
         outcome.l0 = fallback_l0(chapter, plan_row, reason=reason)
         outcome.source = "fallback"
+        outcome.patch_incomplete = True
+        outcome.degraded.append("patch_incomplete：抽取失败，人物/伏笔增量由章表回填")
         return outcome

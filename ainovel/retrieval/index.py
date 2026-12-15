@@ -29,6 +29,28 @@ COLLECTIONS = ("chapters", "settings", "knowledge")
 INDEX_SCHEMA = 2
 KNOWLEDGE_EXTS = (".md", ".txt", ".markdown")
 
+# 内置示例（demo）实体：真实项目里出现即视为污染，索引与检索两侧都过滤
+DEMO_ENTITIES = ("沈砚", "沈三", "苏明远", "阿棠", "沈崇", "青石巷", "寒铁匕首", "檀香信")
+
+
+def _is_demo_text(*values: Any) -> bool:
+    blob = " ".join(str(value or "") for value in values)
+    return any(name in blob for name in DEMO_ENTITIES)
+
+
+def _drop_demo_rows(store: ProjectStore, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if store.is_demo():
+        return rows
+    return [row for row in rows if not _is_demo_text(row.get("text"), row.get("cast"),
+                                                     row.get("scene"), row.get("title"))]
+
+
+def _drop_demo_hits(store: ProjectStore, hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if store.is_demo():
+        return hits
+    return [hit for hit in hits if not _is_demo_text(hit.get("text"), hit.get("cast"),
+                                                     hit.get("scene"))]
+
 
 def _merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
     merged = dict(base)
@@ -270,6 +292,7 @@ def index_chapter(store: ProjectStore, chapter: int, text: str,
         return {"ok": False, "backend": backend_name, "reason": embed_reason, "added": 0}
 
     rows = _chapter_rows(chapter, text, meta or {}, cfg.get("chunking") or {})
+    rows = _drop_demo_rows(store, rows)
     if not rows:
         return {"ok": True, "backend": backend_name, "added": 0, "removed": 0}
     try:
@@ -302,6 +325,7 @@ def _replace_collection(store: ProjectStore, backend: BaseVectorBackend, collect
     if collection in ("settings", "knowledge"):
         # 这两类文档 chapter=0，先清空再写，避免旧版本残留
         backend.delete_chapter(collection, 0)
+    rows = _drop_demo_rows(store, rows)
     if not rows:
         return 0
     embedder, _info, reason = _embed(store, cfg)
@@ -520,6 +544,7 @@ def _keyword_fallback(store: ProjectStore, query: str, chapter: int, k: int,
     cfg = retrieval_config(store, cfg_override)
     hits = search_index(store, query, chapter=chapter, k=k,
                         max_per_chapter=int(cfg.get("max_per_chapter") or 2))
+    hits = _drop_demo_hits(store, hits)
     for hit in hits:
         hit.setdefault("type", "chapter")
         hit.setdefault("collection", "chapters")
@@ -591,6 +616,11 @@ def search(store: ProjectStore, query: str, *, chapter: int, k: Optional[int] = 
     if not hits:
         return _keyword_fallback(store, query, chapter, k, degraded,
                                  "vector_no_hits：向量检索无命中，已用关键词补召", cfg_override)
+
+    hits = _drop_demo_hits(store, hits)
+    if not hits:
+        return _keyword_fallback(store, query, chapter, k, degraded,
+                                 "demo_filtered：检索命中均为内置示例内容，已过滤", cfg_override)
 
     reranker = build_reranker(cfg.get("rerank") or {}) if use_rerank else NoopReranker()
     ranked = reranker.rerank(query, hits, max(k * 2, 8))

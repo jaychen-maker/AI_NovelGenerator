@@ -88,6 +88,12 @@ def measure(text: str, profile: Dict[str, Any],
     last_sentence = (split_sentences(last_para)[-1][2] if split_sentences(last_para) else last_para)
     uplift_hit = next((p for p in uplift_patterns if p in last_sentence), "")
 
+    # 情绪直说：禁用词 + 升华套句按千字频率给分，长文里偶发一两处不再直接判死
+    emotion_positions = list(banned_positions)
+    for pattern in uplift_patterns:
+        emotion_positions.extend(m.start() for m in re.finditer(re.escape(pattern), text))
+    emotion_density = round(len(emotion_positions) / chars * 1000, 2)
+
     style_codes: Dict[str, int] = {}
     for issue in issues or []:
         if issue.kind in ("style", "detect"):
@@ -98,7 +104,7 @@ def measure(text: str, profile: Dict[str, Any],
     max_metaphor = float(profile.get("max_metaphor_per_1000") or 3)
 
     score = 0.0
-    score += min(40.0, len(banned_positions) * 12.0)
+    score += min(40.0, emotion_density * 8.0)
     score += min(16.0, len(connector_positions) * 8.0)
     score += min(24.0, len(ai_hits) * 8.0)
     if lengths and avg_len > max_avg:
@@ -117,6 +123,10 @@ def measure(text: str, profile: Dict[str, Any],
     if banned_positions:
         signals.append({"code": "detect.banned_word", "count": len(banned_positions),
                         "paragraphs": _paragraphs_of(paragraphs, banned_positions)[:3]})
+    if emotion_positions:
+        signals.append({"code": "detect.emotion_direct", "value": emotion_density,
+                        "count": len(emotion_positions),
+                        "paragraphs": _paragraphs_of(paragraphs, emotion_positions)[:3]})
     if connector_positions:
         signals.append({"code": "detect.connector", "count": len(connector_positions),
                         "paragraphs": _paragraphs_of(paragraphs, connector_positions)[:3]})
@@ -141,6 +151,7 @@ def measure(text: str, profile: Dict[str, Any],
         "avg_sentence_len": avg_len,
         "short_ratio": short_ratio,
         "banned_hits": len(banned_positions),
+        "emotion_direct_per_1000": emotion_density,
         "connector_hits": len(connector_positions),
         "metaphor_count": metaphor_count,
         "metaphor_density": metaphor_density,

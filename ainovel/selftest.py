@@ -48,9 +48,23 @@ CATEGORY_LABELS = {
     "pipeline": "流水线问题",
 }
 EXIT_CODES = {"": 0, "connection": 2, "format": 3, "pipeline": 4}
-DEFAULT_WORDS_PER_CHAPTER = 800
+DEFAULT_WORDS_PER_CHAPTER = 1200
 CONNECTION_MARKERS = ("auth", "network", "timeout", "connection", "refused", "401", "403")
 FORMAT_MARKERS = ("invalidjson", "invalid_json", "invalid json", "缺少 beats", "草稿过短", "not json")
+RETRY_MARKERS = ("retry", "retried", "repaired", "fallback", "revise_rejected", "revise_failed",
+                 "segment_", "extract_")
+_MODEL_SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*b(?![a-z])", re.IGNORECASE)
+
+
+def model_size_billions(model: str) -> float:
+    """从模型名里猜参数量（如 qwen2.5-3b → 3.0）；猜不到返回 0。"""
+    match = _MODEL_SIZE_RE.search(str(model or ""))
+    if not match:
+        return 0.0
+    try:
+        return float(match.group(1))
+    except ValueError:  # pragma: no cover - 正则已保证可转
+        return 0.0
 
 
 # --------------------------------------------------------------------------- 配置
@@ -88,6 +102,8 @@ def build_roles(*, provider: str, base_url: str, model: str, api_key: str = "",
             "max_output": max_output,
             "timeout": timeout,
             "local": binding_provider != "openai_compatible",
+            # 本地小模型单次输出偏短：主笔走分段写作（P0-3），其余角色保持单次
+            "segment_mode": role == "writer" and binding_provider != "mock",
         }]}
     return {"schema_version": 1, "lock_local_after_policy": False,
             "max_attempts_per_binding": 1, "roles": bindings}
@@ -243,6 +259,11 @@ def chapter_metrics(project_dir: str, chapter: int, *, profile: Dict[str, Any],
         "words": count_cjk_words(text) if text else 0,
         "elapsed_ms": int(getattr(result, "elapsed_ms", 0) or 0),
         "cost_usd": float(getattr(result, "cost_usd", 0.0) or 0.0),
+        "tokens": int(getattr(result, "tokens", 0) or 0),
+        "calls": int(getattr(result, "calls", 0) or 0),
+        "segments": int(getattr(result, "segments", 0) or 0),
+        "needs_review": bool(getattr(result, "needs_review", False)),
+        "review_codes": list(getattr(result, "review_codes", []) or []),
         "revisions": int(getattr(result, "revisions", 0) or 0),
         "message": str(getattr(result, "message", "") or ""),
         "rule_violations": {
@@ -324,6 +345,8 @@ def run_selftest(
         "chapters": [],
         "totals": {},
         "degraded": [],
+        "warnings": [],
+        "sections": {"blocked": [], "degraded": [], "retries": []},
         "failure": {"category": "", "message": "", "hint": ""},
         "paths": {},
     }
@@ -334,6 +357,12 @@ def run_selftest(
                 on_event(message)
             except Exception:  # 回调异常不影响自检
                 pass
+
+    size = model_size_billions(model)
+    if size and size < 7:
+        result["warnings"].append(
+            f"模型参数量约 {size:g}B（<7B），长篇质量可能不足；仅提示，不阻断自检")
+        emit(f"提示：{size:g}B 模型长篇质量可能不足（继续）")
 
     # 1) 连接预检：连不上就不必跑整条流水线
     emit("检查连接…")
@@ -355,7 +384,10 @@ def run_selftest(
                              "hint": connection.get("hint") or failure_hint(category)}
         result["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        result["sections"] = _sections(result, message)
         result["paths"] = write_report(result, out_dir)
+        result["paths"]["zip_path"] = zip_report(out_dir)
+        atomic_write_json(os.path.join(out_dir, "metrics.json"), result)
         return result
 
     # 2) 嵌入预检（可选）
@@ -401,7 +433,10 @@ def run_selftest(
                              "hint": failure_hint(category)}
         result["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        result["sections"] = _sections(result, init_detail)
         result["paths"] = write_report(result, out_dir)
+        result["paths"]["zip_path"] = zip_report(out_dir)
+        atomic_write_json(os.path.join(out_dir, "metrics.json"), result)
         return result
 
     # 4) 种子 → 设定 → 章表（真实 architect 角色）
@@ -434,7 +469,8 @@ def run_selftest(
     run_error = ""
     try:
         report = api.run(project_dir, chapters=list(range(1, chapters + 1)), resume=False,
-                         roles=roles, retrieval=retrieval, on_event=on_event)
+                         roles=roles, retrieval=retrieval, on_event=on_event,
+                         continue_on_failure=True)
     except Exception as error:
         run_error = f"{type(error).__name__}: {error}"
     run_ok = bool(report and not report.stopped_reason and not run_error)
@@ -468,6 +504,10 @@ def run_selftest(
         "rule_violations": sum(item["rule_violations"]["total"] for item in texts),
         "ai_score_avg": round(sum(int(item["ai_score"] or 0) for item in texts) / len(texts), 1)
         if texts else 0,
+        "tokens": sum(int(item.get("tokens") or 0) for item in result["chapters"]),
+        "calls": sum(int(item.get("calls") or 0) for item in result["chapters"]),
+        "segments": sum(int(item.get("segments") or 0) for item in result["chapters"]),
+        "needs_review": sum(1 for item in result["chapters"] if item.get("needs_review")),
         "degraded": len(result["degraded"]),
     }
 
@@ -484,9 +524,37 @@ def run_selftest(
         }
     result["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+    result["sections"] = _sections(result, run_error or stopped)
     emit("生成报告…")
     result["paths"] = write_report(result, out_dir)
+    try:
+        result["paths"]["zip_path"] = zip_report(out_dir)
+        atomic_write_json(os.path.join(out_dir, "metrics.json"), result)
+    except Exception as error:  # 打包失败不影响报告本身
+        result["paths"]["zip_path"] = ""
+        result["degraded"].append(f"zip_failed:{type(error).__name__}: {error}")
+        result["sections"] = _sections(result, run_error or stopped)
+        write_report(result, out_dir)
     return result
+
+
+def _sections(result: Dict[str, Any], stopped: str) -> Dict[str, List[str]]:
+    """把结果拆成「阻塞 / 降级 / 重试」三节，便于两轮自检对比。"""
+    blocked: List[str] = []
+    if stopped:
+        blocked.append(f"运行中止：{stopped}")
+    for item in result.get("chapters") or []:
+        chapter = item.get("chapter")
+        if not item.get("committed"):
+            blocked.append(f"第 {chapter} 章未提交（{item.get('status') or 'unknown'}）："
+                           f"{item.get('message') or ''}".rstrip("："))
+        elif item.get("needs_review"):
+            codes = "、".join(item.get("review_codes") or []) or "文风提示"
+            blocked.append(f"第 {chapter} 章已提交，但需复核：{codes}")
+    degraded = [str(item) for item in (result.get("degraded") or [])]
+    retries = [item for item in degraded
+               if any(marker in item.lower() for marker in RETRY_MARKERS)]
+    return {"blocked": blocked, "degraded": degraded, "retries": retries}
 
 
 # --------------------------------------------------------------------------- 报告
@@ -521,6 +589,7 @@ def build_report_html(result: Dict[str, Any]) -> str:
             f"<td>{'成功' if item['committed'] else '未完成'}</td>"
             f"<td>{item['words']}</td>"
             f"<td>{item['elapsed_ms']}</td>"
+            f"<td>{item.get('segments', 0)} 段 / {item.get('tokens', 0)} tok</td>"
             f"<td>{item['rule_violations']['total']}</td>"
             f"<td>{item['style_issues']}</td>"
             f"<td>{item['ai_score']}（{_esc(item['ai_level'])}）</td>"
@@ -531,7 +600,7 @@ def build_report_html(result: Dict[str, Any]) -> str:
             f" / 逾期 {len(ledger.get('overdue') or [])}</td>"
             "</tr>"
         )
-    chapter_rows = "\n".join(rows) or "<tr><td colspan=\"10\">没有跑出章节</td></tr>"
+    chapter_rows = "\n".join(rows) or "<tr><td colspan=\"11\">没有跑出章节</td></tr>"
 
     step_rows = "\n".join(
         "<tr>"
@@ -591,6 +660,20 @@ def build_report_html(result: Dict[str, Any]) -> str:
         f" · {connection.get('message') or ''}"
     )
 
+    warnings = result.get("warnings") or []
+    warnings_block = ""
+    if warnings:
+        warnings_block = (
+            '<div class="box warn"><b>提示</b><ul>'
+            + "".join(f"<li>{_esc(item)}</li>" for item in warnings)
+            + "</ul></div>"
+        )
+    sections = result.get("sections") or {}
+
+    def _section_items(items: Any, empty: str) -> str:
+        rows = "".join(f"<li>{_esc(item)}</li>" for item in (items or []))
+        return rows or f'<li class="muted">{empty}</li>'
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -608,6 +691,7 @@ def build_report_html(result: Dict[str, Any]) -> str:
   .box {{ background: #fff; border: 1px solid #d8dce2; border-radius: 10px; padding: 14px 16px; }}
   .box.ok {{ border-left: 5px solid #2e7d32; }}
   .box.bad {{ border-left: 5px solid #c0392b; }}
+  .box.warn {{ border-left: 5px solid #b26a00; background: #fff8e6; margin-top: 12px; }}
   table {{ width: 100%; border-collapse: collapse; background: #fff; font-size: 13px; }}
   th, td {{ border-bottom: 1px solid #e3e6ea; padding: 7px 8px; text-align: left; vertical-align: top; }}
   th {{ background: #eef0f3; font-weight: 600; }}
@@ -634,6 +718,7 @@ def build_report_html(result: Dict[str, Any]) -> str:
      总字数：{totals.get('words', 0)}　规则违规：{totals.get('rule_violations', 0)}　
      平均 AI 味：{totals.get('ai_score_avg', 0)}</p>
 </div>
+{warnings_block}
 
 <h2>二、运行步骤</h2>
 <table>
@@ -643,7 +728,7 @@ def build_report_html(result: Dict[str, Any]) -> str:
 
 <h2>三、每章指标</h2>
 <table>
-<tr><th>章</th><th>状态</th><th>字数</th><th>耗时(ms)</th><th>规则违规</th><th>文风问题</th>
+<tr><th>章</th><th>状态</th><th>字数</th><th>耗时(ms)</th><th>分段 / tokens</th><th>规则违规</th><th>文风问题</th>
 <th>AI 味</th><th>重复短语</th><th>对话句/总句</th><th>伏笔</th></tr>
 {chapter_rows}
 </table>
@@ -654,8 +739,13 @@ def build_report_html(result: Dict[str, Any]) -> str:
 {ledger_table}
 </table>
 
-<h2>五、降级记录</h2>
+<h2>五、阻塞 / 降级 / 重试</h2>
+<h3>阻塞</h3>
+<ul>{_section_items(sections.get("blocked"), "没有阻塞项")}</ul>
+<h3>降级记录</h3>
 <ul>{degraded_rows}</ul>
+<h3>重试</h3>
+<ul>{_section_items(sections.get("retries"), "本轮没有重试记录")}</ul>
 
 <h2>六、正文全文</h2>
 {chapter_sections}
@@ -763,6 +853,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     summary = {
         "ok": result["ok"],
         "failure": result["failure"],
+        "warnings": result.get("warnings") or [],
         "totals": result["totals"],
         "paths": result["paths"],
         "elapsed_ms": result["elapsed_ms"],

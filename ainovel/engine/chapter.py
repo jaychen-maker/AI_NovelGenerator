@@ -33,7 +33,12 @@ from ..quality import rules as rule_checks
 from ..quality import style as style_checks
 from ..quality.detector import detection_issues
 from ..quality.loop import StyleLoop
-from ..quality.reviser import apply_revisions, issues_for_revision, revision_blocks
+from ..quality.reviser import (
+    apply_revisions,
+    dedupe_paragraphs,
+    issues_for_revision,
+    revision_blocks,
+)
 from ..retrieval import ensure_index as ensure_retrieval_index
 from ..retrieval import index_chapter as index_chapter_vectors
 from ..retrieval import index_status as retrieval_index_status
@@ -56,7 +61,7 @@ from ..util import (
 from .extract import DeltaExtractor
 from .indexer import build_query, update_index
 
-PROMPT_VERSION = "ainovel-v0.1"
+PROMPT_VERSION = "ainovel-v0.7.1"
 PLAN_LEVEL_CODES = {"rule.location_teleport", "rule.time_regression", "rule.foreshadow_overdue"}
 
 
@@ -152,8 +157,11 @@ class ChapterRunner:
             return self._result(chapter, state, started, calls_before=calls_before, degraded=degraded)
 
         # 3) draft
-        text, draft_hash = self._ensure_draft(chapter, plan_obj, pack, plan_hash, word_target, guidance, degraded)
-        self._mark(state, "draft", draft_hash, artifact=store.paths.draft_md(chapter))
+        text, draft_hash, segments = self._ensure_draft(chapter, plan_obj, pack, plan_hash,
+                                                        word_target, guidance, degraded)
+        self._mark(state, "draft", draft_hash, artifact=store.paths.draft_md(chapter),
+                   segments=len(segments), segment_words=[row.get("words") for row in segments],
+                   segment_rows=segments)
         state["status"] = "drafted"
         self._save_state(chapter, state)
         if stop_after == "draft":
@@ -181,6 +189,7 @@ class ChapterRunner:
                                 issues=len(report.issues), revisions=revisions, degraded=degraded)
 
         # 6) commit
+        # v0.7.1：只有非文风类 blocker/major 才暂停；文风问题最高 major，永不阻断成稿
         remaining = [i for i in report.blocking_issues if self._should_gate(i)]
         if remaining:
             state["status"] = "needs_review"
@@ -191,8 +200,18 @@ class ChapterRunner:
                 message=f"修订 {revisions} 轮后仍有 {len(remaining)} 条可定位问题，已暂停等待人工确认",
             )
 
+        style_pending = [i for i in report.issues
+                         if i.kind in ("style", "detect") and i.severity in ("blocker", "major")]
+        review_codes = sorted({i.code for i in style_pending})
+        state["needs_review"] = bool(review_codes)
+        state["review_codes"] = review_codes
         result = self._commit(chapter, text, report, plan_row, draft_hash, state, started, calls_before,
                               revisions, degraded)
+        if review_codes:
+            result.needs_review = True
+            result.review_codes = review_codes
+            note = f"已提交；仍有 {len(style_pending)} 条文风提示待复核：" + "、".join(review_codes)
+            result.message = (result.message + "；" if result.message else "") + note
         return result
 
     # ------------------------------------------------------------------ 账本保护
@@ -315,15 +334,18 @@ class ChapterRunner:
         return plan_obj, plan_hash
 
     def _ensure_draft(self, chapter: int, plan_obj: Dict[str, Any], pack: ContextPack, plan_hash: str,
-                      word_target: int, guidance: str, degraded: List[str]) -> Tuple[str, str]:
+                      word_target: int, guidance: str, degraded: List[str]
+                      ) -> Tuple[str, str, List[Dict[str, Any]]]:
         path = self.store.paths.draft_md(chapter)
-        draft_hash = sha1_of(plan_hash, self._binding_signature("writer"), word_target, guidance, PROMPT_VERSION)
+        segment_mode = self._segment_enabled()
+        draft_hash = sha1_of(plan_hash, self._binding_signature("writer"), word_target, guidance,
+                             PROMPT_VERSION, "segment" if segment_mode else "single")
         state = self.store.chapter_state(chapter)
         step = (state.get("steps") or {}).get("draft") or {}
         if step.get("hash") == draft_hash and os.path.exists(path):
             text = read_text(path).strip()
             if text:
-                return text, draft_hash
+                return text, draft_hash, list(step.get("segment_rows") or [])
 
         beats = plan_obj.get("beats") or []
         beat_block = "【本章节拍】\n" + "\n".join(
@@ -332,28 +354,160 @@ class ChapterRunner:
             for idx, beat in enumerate(beats, 1)
         )
         context_text = pack.render() + "\n\n" + beat_block
-        user = templates.draft_prompt(context_text, chapter, word_target)
-        meta = {
-            "chapter": chapter,
-            "plan": plan_obj,
-            "chapter_plan": plan_obj,
-            "characters": self._cast_for_meta(chapter),
-            "location": self.store.chapter_plan(chapter).get("location"),
-            "word_target": word_target,
-            "banned_words": self.style_profile.get("banned_words") or [],
-        }
-        response = self._call("writer", "draft", templates.SYSTEM_WRITER, user, chapter=chapter, meta=meta)
-        text = strip_markdown_headings(response.text).strip()
-        if len(text) < 120:
-            raise LLMError("草稿过短，疑似被截断", kind="empty", provider=response.provider,
-                           model=response.model)
+        segments: List[Dict[str, Any]] = []
+        if segment_mode:
+            text, segments = self._draft_by_segments(chapter, pack, beats, word_target, degraded)
+        else:
+            user = templates.draft_prompt(context_text, chapter, word_target)
+            meta = {
+                "chapter": chapter,
+                "plan": plan_obj,
+                "chapter_plan": plan_obj,
+                "characters": self._cast_for_meta(chapter),
+                "location": self.store.chapter_plan(chapter).get("location"),
+                "word_target": word_target,
+                "banned_words": self.style_profile.get("banned_words") or [],
+            }
+            response = self._call("writer", "draft", templates.SYSTEM_WRITER, user,
+                                  chapter=chapter, meta=meta)
+            text = strip_markdown_headings(response.text).strip()
+            if len(text) < 120:
+                raise LLMError("草稿过短，疑似被截断", kind="empty", provider=response.provider,
+                               model=response.model)
+
+        text, removed = dedupe_paragraphs(text)
+        if removed:
+            degraded.append(f"duplicate_paragraphs_removed:{removed}")
         words = count_cjk_words(text)
         if words < word_target * 0.5:
             degraded.append(f"draft_short：{words} 字 < 目标 {word_target} 的 50%")
         atomic_write_text(path, text + "\n")
+        if segments:
+            atomic_write_json(self.store.paths.p("drafts", f"{chapter:04d}.segments.json"), {
+                "chapter": chapter,
+                "segment_mode": True,
+                "target_words": word_target,
+                "total_words": words,
+                "segments": segments,
+                "at": now_iso(),
+            })
         versions.record_version(self.store, chapter, text, "draft",
                                 note="引擎生成草稿", source="engine")
-        return text, draft_hash
+        return text, draft_hash, segments
+
+    # ------------------------------------------------------------------ 分段写作
+    SEGMENT_MIN_WORDS = 600
+    SEGMENT_MAX_WORDS = 900
+    SEGMENT_LIMIT = 8
+
+    def _segment_enabled(self) -> bool:
+        """settings.segment_mode 或 writer binding 的 segment_mode 任一开启即生效。"""
+        if bool(self.settings.get("segment_mode")):
+            return True
+        try:
+            return any(bool(getattr(binding, "segment_mode", False))
+                       for binding in self.router.bindings_for("writer"))
+        except Exception:  # pragma: no cover - 配置异常时退回单次写作
+            return False
+
+    def _draft_by_segments(self, chapter: int, pack: ContextPack, beats: List[Any],
+                           word_target: int, degraded: List[str]
+                           ) -> Tuple[str, List[Dict[str, Any]]]:
+        """按节拍分段写作：每拍 600–900 字，不足补拍，超过上限停止并标记。"""
+        plan_row = self.store.chapter_plan(chapter)
+        beats = [dict(beat) for beat in beats if isinstance(beat, dict)] or \
+            list(self._fallback_plan(plan_row)["beats"])
+        while len(beats) < 3:
+            beats.append({"goal": f"推进第 {len(beats) + 1} 个节拍",
+                          "action": "把上一拍的线索推向下一步", "turn": "局面再变一次"})
+        beats = beats[:5]
+        segment_words = max(self.SEGMENT_MIN_WORDS,
+                            min(self.SEGMENT_MAX_WORDS, int(word_target / max(1, len(beats)))))
+        min_words = int(word_target * 0.9)
+        max_words = int(word_target * 2.5)
+        context_text = pack.render()
+        rows: List[Dict[str, Any]] = []
+        texts: List[str] = []
+        total = 0
+        tail = ""
+        index = 0
+        while index < len(beats) and len(rows) < self.SEGMENT_LIMIT and total < max_words:
+            beat = beats[index]
+            attempt = 0
+            piece = ""
+            call_start = len(self.router.calls)
+            started = time.monotonic()
+            while attempt < 2:
+                attempt += 1
+                try:
+                    user = templates.segment_prompt(context_text, chapter, index + 1, len(beats),
+                                                    beat, tail, segment_words)
+                    response = self._call(
+                        "writer", f"segment_{index + 1}", templates.SYSTEM_WRITER, user,
+                        chapter=chapter,
+                        meta={
+                            "chapter": chapter,
+                            "plan": {"beats": [beat]},
+                            "chapter_plan": plan_row,
+                            "characters": self._cast_for_meta(chapter),
+                            "location": plan_row.get("location"),
+                            "word_target": segment_words,
+                            "segment": {"index": index + 1, "total": len(beats),
+                                        "goal": beat.get("goal"), "tail": tail},
+                            "banned_words": self.style_profile.get("banned_words") or [],
+                        },
+                    )
+                    piece = strip_markdown_headings(response.text).strip()
+                    if count_cjk_words(piece) < 120:
+                        raise LLMError("分段过短，疑似被截断", kind="empty",
+                                       provider=response.provider, model=response.model)
+                    break
+                except PolicyBlockedError:
+                    raise
+                except LLMError as error:
+                    degraded.append(f"segment_retry:{index + 1}:{error.kind}")
+                    piece = ""
+            if not piece:
+                if texts:
+                    degraded.append(f"segment_aborted:beat_{index + 1}")
+                    break
+                raise LLMError("分段写作首段失败", kind="empty")
+            piece_words = count_cjk_words(piece)
+            rows.append({
+                "index": index + 1,
+                "goal": str(beat.get("goal") or ""),
+                "words": piece_words,
+                "tokens": self._tokens_since(call_start),
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                "attempts": attempt,
+            })
+            texts.append(piece)
+            total += piece_words
+            tail = piece[-200:]
+            index += 1
+            if index >= len(beats) and total < min_words and len(rows) < self.SEGMENT_LIMIT:
+                beats.append(self._fill_beat(plan_row, index + 1))
+                degraded.append(f"segment_fill:{index + 1}")
+            if total > max_words:
+                degraded.append(f"draft_over_limit：{total} 字 > 上限 {max_words}")
+                break
+        if total < min_words:
+            degraded.append(f"draft_short：{total} 字 < 目标 {word_target} 的 90%")
+        return "\n\n".join(texts), rows
+
+    def _fill_beat(self, plan_row: Dict[str, Any], index: int) -> Dict[str, Any]:
+        """补拍节拍：从章表的 hook / turn 推进一步，不引入新设定。"""
+        lead = (plan_row.get("characters_involved") or ["主角"])[0]
+        return {
+            "goal": f"补拍第 {index} 拍：{plan_row.get('hook') or '把局面再推一步'}",
+            "action": f"{lead}顺着上一条线索继续查，代价更具体",
+            "turn": plan_row.get("turn") or "线索指向新的疑点",
+        }
+
+    def _tokens_since(self, start: int) -> int:
+        rows = self.router.calls[start:]
+        return sum(int(row.get("prompt_tokens") or 0) + int(row.get("completion_tokens") or 0)
+                   for row in rows)
 
     def _ensure_audit(self, chapter: int, text: str, plan_row: Dict[str, Any],
                       prev_plan: Optional[Dict[str, Any]], draft_hash: str,
@@ -470,11 +624,13 @@ class ChapterRunner:
                 return text, self._report_from_dict(chapter, saved), int(step.get("rounds") or 0)
 
         threshold = float(self.settings.get("style_max_ai_score") or 35)
+        revised_indices: set = set()
 
         def revise_once(current_text: str, targets: List[Issue]):
             blocks = revision_blocks(current_text, targets)
             if not blocks:
                 return None
+            expected = {int(block["index"]): str(block["text"]) for block in blocks}
             user = templates.revise_prompt(chapter, blocks, issues_for_revision(targets),
                                            self._style_brief())
             meta = {
@@ -496,7 +652,16 @@ class ChapterRunner:
             if not data or not isinstance(data.get("paragraphs"), list):
                 degraded.append("revise_invalid_json")
                 return None
-            new_text, replaced = apply_revisions(current_text, data["paragraphs"])
+            rejections: List[Dict[str, Any]] = []
+            new_text, replaced = apply_revisions(current_text, data["paragraphs"],
+                                                 expected=expected, already=revised_indices,
+                                                 rejections=rejections)
+            for item in rejections:
+                degraded.append(f"revise_rejected:{item.get('reason')}:{item.get('index')}")
+            if replaced:
+                new_text, duplicates = dedupe_paragraphs(new_text)
+                if duplicates:
+                    degraded.append(f"revise_duplicate_removed:{duplicates}")
             if replaced == 0:
                 degraded.append("revise_no_change")
             # 修完重跑规则 + 文风 + 检测；只有审校层还有 blocker 时才再调评审模型
@@ -509,7 +674,7 @@ class ChapterRunner:
             return new_text, replaced, new_report.issues
 
         loop = StyleLoop(profile=self.style_profile, max_rounds=max_rounds, threshold=threshold,
-                         gate=self._should_gate)
+                         gate=lambda issue: issue.paragraph is not None)
         result = loop.run(text, report.issues, revise_once)
 
         final_report = AuditReport(chapter=chapter, issues=result.issues, checked_at=now_iso(),
@@ -716,7 +881,12 @@ class ChapterRunner:
 
     @staticmethod
     def _should_gate(issue: Issue) -> bool:
-        """计划层面的问题（地点/时间/伏笔）无法靠改段落修复，只提示不阻断提交。"""
+        """能靠改段落修复的问题才 gate；计划层面与文风提示只展示不阻塞。
+
+        v0.7.1：style/detect 类问题最高 major，永不阻塞 commit。
+        """
+        if issue.kind in ("style", "detect"):
+            return False
         return issue.code not in PLAN_LEVEL_CODES
 
     def _report_from_dict(self, chapter: int, data: Dict[str, Any]) -> AuditReport:
@@ -748,9 +918,14 @@ class ChapterRunner:
                 calls_before: Optional[int] = None, words: int = 0, issues: int = 0,
                 revisions: int = 0, committed: bool = False, duplicate: bool = False,
                 degraded: Optional[List[str]] = None, message: str = "") -> ChapterResult:
-        cost, tokens = self._consume_calls(calls_before or 0)
+        rows = self.router.calls[calls_before or 0:]
+        cost = sum(float(row.get("cost_usd") or 0) for row in rows)
+        tokens = sum(int(row.get("prompt_tokens") or 0) + int(row.get("completion_tokens") or 0)
+                     for row in rows)
         fresh = self.store.chapter_state(chapter)
         commit_step = (state.get("steps") or {}).get("commit") or {}
+        draft_step = (state.get("steps") or {}).get("draft") or {}
+        review_codes = list(state.get("review_codes") or fresh.get("review_codes") or [])
         return ChapterResult(
             chapter=chapter,
             status=str(state.get("status") or "pending"),
@@ -767,6 +942,11 @@ class ChapterRunner:
             words=words,
             cost_usd=round(cost, 8),
             elapsed_ms=int((time.monotonic() - started) * 1000),
+            tokens=tokens,
+            calls=len(rows),
+            segments=int(draft_step.get("segments") or 0),
+            needs_review=bool(review_codes),
+            review_codes=review_codes,
             degraded=list(degraded or []),
             message=message,
         )

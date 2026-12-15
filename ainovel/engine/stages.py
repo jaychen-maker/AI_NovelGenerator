@@ -157,39 +157,91 @@ def _story_time(index: int) -> str:
     return f"第{day}日 {slot}"
 
 
-def _deterministic_seed(seed_text: str, genre: str) -> Dict[str, Any]:
+def _deterministic_seed(seed_text: str, genre: str, *, demo: bool = False) -> Dict[str, Any]:
     logline = (seed_text or "").strip().replace("\n", " ")[:200]
+    if demo:
+        if not logline:
+            logline = "账房沈砚收到一封带檀香味的匿名信，父亲之死另有隐情。"
+        return {
+            "schema_version": 1,
+            "logline": logline,
+            "protagonist": "沈砚",
+            "desire": "查清父亲死亡的真相，把顾家的账目握在自己手里",
+            "obstacle": "苏明远掌握外账与父亲旧日关系，且不断试探他的底线",
+            "unique_setting": "檀香只随南洋商船入城，香味成为串联线索的物证",
+            "genre": genre,
+            "risk_level": "low",
+            "created_at": now_iso(),
+        }
+    # 非 demo：只用用户种子推导，绝不引入内置示例人物/地点
     if not logline:
-        logline = "账房沈砚收到一封带檀香味的匿名信，父亲之死另有隐情。"
+        logline = "一个普通人在旧城被卷进一桩旧案，必须在真相与安稳之间做出选择。"
     return {
         "schema_version": 1,
         "logline": logline,
-        "protagonist": "沈砚",
-        "desire": "查清父亲死亡的真相，把顾家的账目握在自己手里",
-        "obstacle": "苏明远掌握外账与父亲旧日关系，且不断试探他的底线",
-        "unique_setting": "檀香只随南洋商船入城，香味成为串联线索的物证",
+        "protagonist": "主角",
+        "desire": "查清旧案真相",
+        "obstacle": "对手掌握关键证据并不断试探",
+        "unique_setting": logline[:40],
         "genre": genre,
         "risk_level": "low",
         "created_at": now_iso(),
     }
 
 
-def _deterministic_premise(seed: Dict[str, Any], genre: str) -> Dict[str, Any]:
-    premise = (
-        "沈砚接手顾家账房后收到一封匿名威胁信，信纸带檀香味。他先怀疑外账管事苏明远，"
-        "又发现父亲留下的寒铁匕首被人为折断、断口有新锉痕。阿棠欲言又止，宅中木箱来路不明。"
-        "中段沈砚以查账为名试探苏明远，反被对方点破他在翻父亲的旧信，二人从暗斗转为明争；"
-        "父亲之死从“急病”变成“灭口”，沈砚也第一次动手。终局他必须在交出账本换平安与"
-        "揭开真相之间选择，而檀香味的来源会把他引向比苏明远更高的一层人。"
-    )
+def _deterministic_premise(seed: Dict[str, Any], genre: str, *, demo: bool = False) -> Dict[str, Any]:
+    if demo:
+        premise = (
+            "沈砚接手顾家账房后收到一封匿名威胁信，信纸带檀香味。他先怀疑外账管事苏明远，"
+            "又发现父亲留下的寒铁匕首被人为折断、断口有新锉痕。阿棠欲言又止，宅中木箱来路不明。"
+            "中段沈砚以查账为名试探苏明远，反被对方点破他在翻父亲的旧信，二人从暗斗转为明争；"
+            "父亲之死从“急病”变成“灭口”，沈砚也第一次动手。终局他必须在交出账本换平安与"
+            "揭开真相之间选择，而檀香味的来源会把他引向比苏明远更高的一层人。"
+        )
+    else:
+        logline = str(seed.get("logline") or "").strip() or "一个普通人被卷进旧案"
+        premise = (
+            f"{logline}。故事从中段的一次试探开始：主角先被误导，再发现关键物证，"
+            "与对手从暗斗转为明争。中段代价具体化，主角第一次主动出手；终局他必须在"
+            "公开真相与保住身边人之间选择，而旧案的源头会指向比对手更高的一层人。"
+        )
     return {
         "schema_version": 1,
         "premise": premise,
-        "themes": ["隐忍与爆发", "信任的价格", "父子之间未说完的话"],
-        "compass": "终局方向：沈砚拿到完整檀香信并指认真凶，代价是失去顾宅；长线：檀香来源、断刃、阿棠的隐瞒。",
+        "themes": ["隐忍与爆发", "信任的价格", "未说完的话"],
+        "compass": "终局方向：主角拿到完整证据并指认真凶，代价是失去现有的位置；长线：旧案源头与身边人的隐瞒。",
         "tone": "冷硬悬疑，克制的第三人称限知",
         "genre": genre,
         "created_at": now_iso(),
+    }
+
+
+def _deterministic_cast(*, demo: bool = False) -> List[Dict[str, Any]]:
+    if demo:
+        return [dict(item) for item in DEMO_CAST]
+    return [
+        {"id": "C-001", "name": "主角", "aliases": [], "role": "protagonist", "status": "alive",
+         "location": "", "description": "谨慎，习惯先听完再开口。", "body_state": "",
+         "psychology": "想查清旧案，又怕连累身边人", "inventory": []},
+        {"id": "C-002", "name": "对手", "aliases": [], "role": "rival", "status": "alive",
+         "location": "", "description": "掌握关键证据，不断试探主角底线。", "body_state": "",
+         "psychology": "试探主角知道多少", "inventory": []},
+    ]
+
+
+def _deterministic_world(*, demo: bool = False) -> Dict[str, List[Dict[str, Any]]]:
+    if demo:
+        return {
+            "rules": [bible.make_rule(rid, statement, rule_type=rule_type, hard=True)
+                      for rid, statement, rule_type in DEMO_RULES],
+            "geography": [dict(item) for item in DEMO_GEOGRAPHY],
+        }
+    return {
+        "rules": [
+            bible.make_rule("W-R001", "入夜后旧城宵禁，街上只有巡夜人。", rule_type="时间", hard=True),
+            bible.make_rule("W-R002", "关键物证只有一件，且不可复制。", rule_type="设定", hard=True),
+        ],
+        "geography": [{"id": "W-G001", "name": "旧城", "description": "两进院落与一条石街。"}],
     }
 
 
@@ -227,34 +279,69 @@ def _deterministic_arcs(chapters: int) -> Dict[str, Any]:
     }
 
 
-def _deterministic_chapters(chapters: int, words_per_chapter: int) -> List[Dict[str, Any]]:
+def _chapter_foreshadow_ops(chapter: int, hook: str, title: str) -> List[Dict[str, Any]]:
+    """非 demo 项目的确定性伏笔安排：本章 plant 一条，上一章 advance，三章前 payoff。"""
+    ops: List[Dict[str, Any]] = []
+    if chapter > 3:
+        ops.append({"id": f"T-{chapter - 3:03d}", "op": "payoff"})
+    if chapter > 1:
+        ops.append({"id": f"T-{chapter - 1:03d}", "op": "advance"})
+    ops.append({"id": f"T-{chapter:03d}", "op": "plant",
+                "title": (hook or title or f"第{chapter}章线索")[:24]})
+    return ops
+
+
+def _deterministic_chapters(chapters: int, words_per_chapter: int, *, demo: bool = False,
+                            cast: Optional[List[str]] = None,
+                            location: str = "") -> List[Dict[str, Any]]:
+    """确定性章表：demo 项目用内置示例，其余项目只用 cast/location 推导，不含内置样例。"""
     plans: List[Dict[str, Any]] = []
+    cast_names = [str(name) for name in (cast or ([] if not demo else ["沈砚", "苏明远", "阿棠"]))]
+    if not cast_names:
+        cast_names = ["主角", "对手"]
     for index in range(1, chapters + 1):
-        template = _CHAPTER_TEMPLATES[(index - 1) % len(_CHAPTER_TEMPLATES)]
-        repeat = (index - 1) // len(_CHAPTER_TEMPLATES)
-        title = template["title"] if repeat == 0 else f"{template['title']}·{repeat + 1}"
-        plans.append(
-            {
-                "chapter": index,
-                "volume": 1,
-                "arc": 1,
-                "title": title,
-                "goal": template["goal"],
-                "conflict": template["conflict"],
-                "turn": template["turn"],
-                "hook": template["hook"],
-                "emotion_curve": ["压抑", "紧绷", "决断"],
-                "pov": "C-001",
-                "characters_involved": template["characters_involved"],
-                "key_items": template["key_items"],
-                "location": template["location"],
-                "story_time": _story_time(index),
-                "word_target": words_per_chapter,
-                "foreshadow_ops": [{"id": "T-001", "op": "plant" if index == 1 else "advance"}],
-                "hook_type": "物件",
-                "status": "planned",
-            }
-        )
+        if demo:
+            template = _CHAPTER_TEMPLATES[(index - 1) % len(_CHAPTER_TEMPLATES)]
+            repeat = (index - 1) // len(_CHAPTER_TEMPLATES)
+            title = template["title"] if repeat == 0 else f"{template['title']}·{repeat + 1}"
+            goal, conflict = template["goal"], template["conflict"]
+            turn, hook = template["turn"], template["hook"]
+            involved = list(template["characters_involved"])
+            loc = template["location"]
+            items = list(template["key_items"])
+            ops = [{"id": "T-001", "op": "plant" if index == 1 else "advance"}]
+        else:
+            lead = cast_names[0]
+            rival = cast_names[1] if len(cast_names) > 1 else "对手"
+            title = f"第{index}章"
+            goal = f"{lead}推进第 {index} 个转折"
+            conflict = f"{lead}与{rival}围绕线索的试探"
+            turn = "试探被识破，线索指向意料之外的人"
+            hook = f"第{index}章末尾出现新的物证"
+            involved = cast_names[:2]
+            loc = location or "旧城"
+            items = ["线索"]
+            ops = _chapter_foreshadow_ops(index, hook, title)
+        plans.append({
+            "chapter": index,
+            "volume": 1,
+            "arc": 1,
+            "title": title,
+            "goal": goal,
+            "conflict": conflict,
+            "turn": turn,
+            "hook": hook,
+            "emotion_curve": ["压抑", "紧绷", "决断"],
+            "pov": "C-001",
+            "characters_involved": involved,
+            "key_items": items,
+            "location": loc,
+            "story_time": _story_time(index),
+            "word_target": words_per_chapter,
+            "foreshadow_ops": ops,
+            "hook_type": "物件",
+            "status": "planned",
+        })
     return plans
 
 
@@ -429,18 +516,50 @@ def _normalize_volumes(raw: Dict[str, Any], chapters: int) -> Tuple[Dict[str, An
 
 
 def _normalize_chapters(raw: Any, count: int, words_per_chapter: int,
-                        *, source: str) -> Tuple[List[Dict[str, Any]], List[str]]:
-    fallback = _deterministic_chapters(count, words_per_chapter)
+                        *, source: str, demo: bool = False,
+                        cast: Optional[List[str]] = None,
+                        location: str = "") -> Tuple[List[Dict[str, Any]], List[str]]:
+    """只接受模型真正给出的章节，绝不用内置样例补足缺失章（v0.7.1）。"""
     notes: List[str] = []
     plans: List[Dict[str, Any]] = []
+    rows = raw if isinstance(raw, list) else []
+    if not isinstance(raw, list):
+        notes.append("chapter_table_not_list")
+    cast_names = [str(name) for name in (cast or ([] if not demo else ["沈砚", "苏明远", "阿棠"]))]
+    if not cast_names:
+        cast_names = ["主角", "对手"]
     previous_time = None
     for index in range(1, count + 1):
-        base = dict(fallback[index - 1])
-        item = raw[index - 1] if isinstance(raw, list) and index - 1 < len(raw) else None
-        item = item if isinstance(item, dict) else {}
-        for key in ("title", "goal", "conflict", "turn", "hook", "location"):
-            if str(item.get(key) or "").strip():
-                base[key] = str(item[key]).strip()
+        if index - 1 >= len(rows):
+            break
+        item = rows[index - 1] if isinstance(rows[index - 1], dict) else {}
+        if not item:
+            notes.append(f"chapter_{index}_empty")
+        title = str(item.get("title") or "").strip() or f"第{index}章"
+        goal = str(item.get("goal") or "").strip() or title
+        base: Dict[str, Any] = {
+            "chapter": index,
+            "volume": 1,
+            "arc": 1,
+            "title": title,
+            "goal": goal,
+            "conflict": str(item.get("conflict") or "").strip(),
+            "turn": str(item.get("turn") or "").strip(),
+            "hook": str(item.get("hook") or "").strip(),
+            "emotion_curve": ["压抑", "紧绷", "决断"],
+            "pov": str(item.get("pov") or "C-001"),
+            "characters_involved": cast_names[:2],
+            "key_items": [],
+            "location": str(item.get("location") or location or "旧城"),
+            "story_time": _story_time(index),
+            "word_target": words_per_chapter,
+            "hook_type": "物件",
+            "status": "planned",
+            "source": source,
+        }
+        for key in ("conflict", "turn", "hook"):
+            if not base[key]:
+                notes.append(f"chapter_{index}_missing_{key}")
         if isinstance(item.get("characters_involved"), list) and item["characters_involved"]:
             base["characters_involved"] = [str(name) for name in item["characters_involved"]]
         if isinstance(item.get("key_items"), list) and item["key_items"]:
@@ -450,8 +569,6 @@ def _normalize_chapters(raw: Any, count: int, words_per_chapter: int,
                 base["word_target"] = max(200, int(item["word_target"]))
             except (TypeError, ValueError):
                 notes.append(f"chapter_{index}_bad_word_target")
-        if item.get("pov"):
-            base["pov"] = str(item["pov"])
 
         story_time = str(item.get("story_time") or "").strip()
         parsed = rule_checks.parse_story_time(story_time) if story_time else None
@@ -464,8 +581,15 @@ def _normalize_chapters(raw: Any, count: int, words_per_chapter: int,
             story_time = _story_time(index)
         base["story_time"] = story_time
         previous_time = rule_checks.parse_story_time(story_time)
-        base["source"] = source
+
+        ops = item.get("foreshadow_ops")
+        if isinstance(ops, list) and any(isinstance(op, dict) and op.get("id") for op in ops):
+            base["foreshadow_ops"] = [op for op in ops if isinstance(op, dict) and op.get("id")]
+        else:
+            base["foreshadow_ops"] = _chapter_foreshadow_ops(index, base["hook"], title)
         plans.append(base)
+    if len(plans) < count:
+        notes.append(f"chapter_table_short:{len(plans)}/{count}")
     return plans, notes
 
 
@@ -480,11 +604,17 @@ def _write_stage(store: ProjectStore, name: str, payload: Dict[str, Any]) -> str
 
 def run_stage(store: ProjectStore, stage: str, *, chapters: int = 3,
               words_per_chapter: int = 1200, genre: str = "悬疑",
-              router: Any = None, force: bool = False) -> Dict[str, Any]:
-    """执行一个反向扩写阶段；已存在产物时默认复用（可 force 重算）。"""
+              router: Any = None, force: bool = False,
+              demo: Optional[bool] = None) -> Dict[str, Any]:
+    """执行一个反向扩写阶段；已存在产物时默认复用（可 force 重算）。
+
+    demo=None 时读项目标记：只有显式 `--demo` 创建的临时项目才允许内置示例
+    人物/地点/章表；真实项目缺少模型输出时明确报错，绝不用样例填充。
+    """
     if stage not in STAGES:
         raise ProjectError(f"未知阶段：{stage}；可选：{', '.join(STAGES)}")
     store.ensure_layout()
+    demo = store.is_demo() if demo is None else bool(demo)
     seed_text = store.seed_text()
 
     if stage == "seed":
@@ -492,7 +622,7 @@ def run_stage(store: ProjectStore, stage: str, *, chapters: int = 3,
         if os.path.exists(path) and not force:
             source = (_stage_state(store)["stages"].get(stage) or {}).get("source") or "existing"
             return {"stage": stage, "path": path, "reused": True, "source": source}
-        fallback = _deterministic_seed(seed_text, genre)
+        fallback = _deterministic_seed(seed_text, genre, demo=demo)
         data, source, degraded = _call_architect(
             store, router, stage,
             templates.architect_seed_prompt(seed_text, genre, chapters, words_per_chapter),
@@ -520,8 +650,8 @@ def run_stage(store: ProjectStore, stage: str, *, chapters: int = 3,
         if os.path.exists(path) and not force:
             source = (_stage_state(store)["stages"].get(stage) or {}).get("source") or "existing"
             return {"stage": stage, "path": path, "reused": True, "source": source}
-        seed = store.outline_seed() or _deterministic_seed(seed_text, genre)
-        fallback = _deterministic_premise(seed, genre)
+        seed = store.outline_seed() or _deterministic_seed(seed_text, genre, demo=demo)
+        fallback = _deterministic_premise(seed, genre, demo=demo)
         data, source, degraded = _call_architect(
             store, router, stage, templates.architect_premise_prompt(seed, genre), fallback,
             chapters=chapters, words_per_chapter=words_per_chapter,
@@ -548,9 +678,9 @@ def run_stage(store: ProjectStore, stage: str, *, chapters: int = 3,
             source = (_stage_state(store)["stages"].get(stage) or {}).get("source") or "existing"
             return {"stage": stage, "reused": True, "source": source,
                     "characters": len(docs["characters"]["characters"])}
-        fallback = [dict(item) for item in DEMO_CAST]
-        seed = store.outline_seed() or _deterministic_seed(seed_text, genre)
-        premise = store.outline_premise() or _deterministic_premise(seed, genre)
+        fallback = _deterministic_cast(demo=demo)
+        seed = store.outline_seed() or _deterministic_seed(seed_text, genre, demo=demo)
+        premise = store.outline_premise() or _deterministic_premise(seed, genre, demo=demo)
         data, source, degraded = _call_architect(
             store, router, stage, templates.architect_cast_prompt(seed, premise, chapters),
             {"characters": fallback}, chapters=chapters, words_per_chapter=words_per_chapter,
@@ -578,11 +708,11 @@ def run_stage(store: ProjectStore, stage: str, *, chapters: int = 3,
             source = (_stage_state(store)["stages"].get(stage) or {}).get("source") or "existing"
             return {"stage": stage, "reused": True, "source": source,
                     "rules": len(docs["world"]["rules"])}
-        fallback_rules = [bible.make_rule(rid, statement, rule_type=rule_type, hard=True)
-                          for rid, statement, rule_type in DEMO_RULES]
-        fallback_geography = [dict(item) for item in DEMO_GEOGRAPHY]
-        seed = store.outline_seed() or _deterministic_seed(seed_text, genre)
-        premise = store.outline_premise() or _deterministic_premise(seed, genre)
+        fallback_world = _deterministic_world(demo=demo)
+        fallback_rules = fallback_world["rules"]
+        fallback_geography = fallback_world["geography"]
+        seed = store.outline_seed() or _deterministic_seed(seed_text, genre, demo=demo)
+        premise = store.outline_premise() or _deterministic_premise(seed, genre, demo=demo)
         data, source, degraded = _call_architect(
             store, router, stage, templates.architect_world_prompt(seed, premise),
             {"rules": fallback_rules, "geography": fallback_geography},
@@ -625,8 +755,8 @@ def run_stage(store: ProjectStore, stage: str, *, chapters: int = 3,
         if os.path.exists(volumes_path) and os.path.exists(arcs_path) and not force:
             source = (_stage_state(store)["stages"].get(stage) or {}).get("source") or "existing"
             return {"stage": stage, "reused": True, "source": source}
-        seed = store.outline_seed() or _deterministic_seed(seed_text, genre)
-        premise = store.outline_premise() or _deterministic_premise(seed, genre)
+        seed = store.outline_seed() or _deterministic_seed(seed_text, genre, demo=demo)
+        premise = store.outline_premise() or _deterministic_premise(seed, genre, demo=demo)
         fallback_volumes = _deterministic_volumes(chapters)
         fallback_arcs = _deterministic_arcs(chapters)
         data, source, degraded = _call_architect(
@@ -653,51 +783,120 @@ def run_stage(store: ProjectStore, stage: str, *, chapters: int = 3,
         source = (_stage_state(store)["stages"].get(stage) or {}).get("source") or "existing"
         return {"stage": stage, "reused": True, "source": source,
                 "chapters": len(store.chapter_plans())}
-    seed = store.outline_seed() or _deterministic_seed(seed_text, genre)
-    fallback = _deterministic_chapters(chapters, words_per_chapter)
-    data, source, degraded = _call_architect(
-        store, router, stage,
-        templates.architect_chapters_prompt(seed, store.outline_volumes(), chapters),
-        {"chapters": fallback}, chapters=chapters, words_per_chapter=words_per_chapter,
-    )
-    plans = fallback
-    if source == "llm":
-        plans, notes = _normalize_chapters((data or {}).get("chapters"), chapters,
-                                           words_per_chapter, source="llm")
-        degraded.extend(notes)
-        if not plans:
-            plans = fallback
-            source = "deterministic"
+    seed = store.outline_seed() or _deterministic_seed(seed_text, genre, demo=demo)
+    cast_names = _project_cast_names(store, demo=demo)
+    location = _project_location(store, demo=demo)
+    plans: List[Dict[str, Any]] = []
+    source = "deterministic"
+    degraded: List[str] = []
+    if router is None:
+        # 显式离线（use_llm=False）：确定性模板；非 demo 项目只用 cast/location 推导
+        plans = _deterministic_chapters(chapters, words_per_chapter, demo=demo,
+                                        cast=cast_names, location=location)
+        if not demo:
+            degraded.append("chapter_table_offline：未调用模型，按章表模板生成")
+    else:
+        last_count = 0
+        for attempt in (1, 2):
+            prefix = "" if attempt == 1 else "retry:"
+            data, call_source, notes = _call_architect(
+                store, router, stage,
+                templates.architect_chapters_prompt(seed, store.outline_volumes(), chapters),
+                {}, chapters=chapters, words_per_chapter=words_per_chapter,
+            )
+            degraded.extend(prefix + note for note in notes)
+            if call_source != "llm":
+                degraded.append(f"{prefix}chapter_table_no_llm_output")
+                continue
+            candidate, norm_notes = _normalize_chapters(
+                (data or {}).get("chapters"), chapters, words_per_chapter,
+                source="llm", demo=demo, cast=cast_names, location=location)
+            degraded.extend(prefix + note for note in norm_notes)
+            last_count = len(candidate)
+            plans = candidate
+            if last_count >= chapters:
+                source = "llm"
+                break
+        if source != "llm" or len(plans) < chapters:
+            if demo:
+                # demo 项目才允许用内置样例补足（只出现在显式 --demo 的临时项目）
+                plans = _deterministic_chapters(chapters, words_per_chapter, demo=True,
+                                                cast=cast_names, location=location)
+                source = "deterministic"
+                degraded.append("chapter_table_demo_fallback：demo 项目用内置样例补足")
+            else:
+                raise ProjectError(
+                    f"章表只生成 {last_count} 章，需要 {chapters} 章；"
+                    "已重试一次仍不完整，拒绝用内置样例填充（请换更强的模型，"
+                    "或用 --demo 跑离线示例）"
+                )
+    plans = plans[:chapters]
     store.save_outline(plans, meta={"volume": 1, "arc": 1, "generated_by": "ainovel/stages",
                                     "source": source})
     docs = bible.load_bible_docs(store.root) if bible.bible_exists(store.root) else None
     name_to_id = {char["name"]: char["id"]
                   for char in ((docs or {}).get("characters", {}).get("characters") or [])}
-    if not name_to_id:
-        name_to_id = {char["name"]: char["id"] for char in DEMO_CAST}
-    _ensure_bible(
-        store,
-        characters=[],
-        rules=[],
-        threads=[bible.make_thread(t["id"], t["title"], detail=t["detail"],
-                                   setup_chapter=t["setup_chapter"], due=t["due"])
-                 for t in DEMO_THREADS],
-        plan=[
-            bible.make_chapter_plan_entry(
-                p["chapter"], title=p["title"],
-                cast=[name_to_id.get(name, name) for name in p["characters_involved"]],
-                location=p["location"], story_day=None, plant=[],
-                notes={"goal": p["goal"], "conflict": p["conflict"],
-                       "turn": p["turn"], "hook": p["hook"]},
-            )
-            for p in plans
-        ],
-        merge=True,
-    )
+    threads: List[Dict[str, Any]] = []
+    if demo:
+        threads = [bible.make_thread(t["id"], t["title"], detail=t["detail"],
+                                     setup_chapter=t["setup_chapter"], due=t["due"])
+                   for t in DEMO_THREADS]
+    else:
+        seen: set = set()
+        for plan in plans:
+            for op in plan.get("foreshadow_ops") or []:
+                thread_id = str(op.get("id") or "")
+                if op.get("op") != "plant" or not thread_id or thread_id in seen:
+                    continue
+                seen.add(thread_id)
+                threads.append(bible.make_thread(
+                    thread_id, str(op.get("title") or plan.get("hook") or plan["title"])[:40],
+                    detail=str(plan.get("hook") or ""),
+                    setup_chapter=int(plan["chapter"]),
+                    due=[int(plan["chapter"]) + 2, int(plan["chapter"]) + 4],
+                ))
+    entries = []
+    for plan in plans:
+        ops = [op for op in (plan.get("foreshadow_ops") or []) if isinstance(op, dict)]
+        entries.append(bible.make_chapter_plan_entry(
+            plan["chapter"], title=plan["title"],
+            cast=[name_to_id.get(name, name) for name in plan["characters_involved"]],
+            location=plan["location"], story_day=None,
+            plant=[str(op["id"]) for op in ops if op.get("op") == "plant"],
+            advance=[str(op["id"]) for op in ops if op.get("op") == "advance"],
+            payoff=[str(op["id"]) for op in ops if op.get("op") in ("payoff", "close", "closed")],
+            notes={"goal": plan["goal"], "conflict": plan["conflict"],
+                   "turn": plan["turn"], "hook": plan["hook"]},
+        ))
+    _ensure_bible(store, characters=[], rules=[], threads=threads, plan=entries, merge=True)
     _record_stage(store, stage, source=source, path=store.paths.chapters_json, degraded=degraded,
                   extra={"chapters": len(plans)})
     return {"stage": stage, "reused": False, "chapters": len(plans), "source": source,
             "degraded": degraded}
+
+
+def _project_cast_names(store: ProjectStore, *, demo: bool = False) -> List[str]:
+    if demo:
+        return [str(char["name"]) for char in DEMO_CAST]
+    if bible.bible_exists(store.root):
+        docs = bible.load_bible_docs(store.root)
+        names = [str(char.get("name")) for char in (docs["characters"].get("characters") or [])
+                 if char.get("name")]
+        if names:
+            return names
+    return ["主角", "对手"]
+
+
+def _project_location(store: ProjectStore, *, demo: bool = False) -> str:
+    if demo:
+        return str(DEMO_GEOGRAPHY[0]["name"])
+    if bible.bible_exists(store.root):
+        docs = bible.load_bible_docs(store.root)
+        names = [str(item.get("name")) for item in (docs["world"].get("geography") or [])
+                 if item.get("name")]
+        if names:
+            return names[0]
+    return "旧城"
 
 
 def _ensure_bible(store: ProjectStore, *, characters: List[Dict[str, Any]], rules: List[Dict[str, Any]],
@@ -746,8 +945,12 @@ def create_project(
     words_per_chapter: int = 1200,
     provider: str = "mock",
     force: bool = False,
+    demo: bool = False,
 ) -> Dict[str, Any]:
-    """初始化项目：目录、project.json、角色链、文风档案、S1–S6 与设定库。"""
+    """初始化项目：目录、project.json、角色链、文风档案、S1–S6 与设定库。
+
+    demo=True 时（仅 CLI `--demo` 的临时项目）才允许内置示例人物/地点/章表。
+    """
     store = ProjectStore(project_dir)
     if store.exists() and not force:
         raise ProjectError(f"{store.root} 已存在项目（project.json）；如需重建请显式 force")
@@ -775,6 +978,7 @@ def create_project(
         "title": _derive_title(seed_text),
         "genre": genre,
         "provider": provider,
+        "demo": bool(demo),
         "settings": settings,
         "progress": {"chapters": {}, "last_committed_chapter": 0},
         "stats": {"cost_total_usd": 0.0, "tokens_total": 0, "elapsed_ms_total": 0, "chapters": {}},
@@ -786,7 +990,7 @@ def create_project(
             f.write(seed_text.strip() + "\n")
     elif not os.path.exists(store.paths.seed_md):
         with open(store.paths.seed_md, "w", encoding="utf-8") as f:
-            f.write(DEFAULT_SEED.strip() + "\n")
+            f.write((DEMO_SEED if demo else DEFAULT_SEED).strip() + "\n")
 
     roles = mock_roles("mock-writer") if provider == "mock" else default_roles()
     atomic_write_json(store.paths.roles_json, roles)
@@ -794,7 +998,7 @@ def create_project(
     atomic_write_json(os.path.join(store.paths.index_dir, "meta.json"), index_meta(store))
 
     router = None
-    if provider == "mock":
+    if provider == "mock" and not demo:
         from ..llm.mock import MockProvider
         from ..llm.router import RoleRouter
 
@@ -824,7 +1028,14 @@ def _derive_title(seed_text: str) -> str:
     return line[:24] or "未命名长篇"
 
 
-DEFAULT_SEED = """# 檀香
+DEFAULT_SEED = """# 旧案
+
+一个在旧城做账的年轻人接手一桩旧账，发现一封没有署名的信。信上的日期
+与一桩旧案对不上。他先怀疑管外账的同事，又发现关键物证被人动过。入夜后
+旧城宵禁，街上只有巡夜人的脚步。
+"""
+
+DEMO_SEED = """# 檀香
 
 账房沈砚在父亲死后接手顾家账目。第一日黄昏，他在书房发现一封匿名信，
 信纸带着檀香味——那是南洋商船才带来的香料。父亲留下的寒铁匕首断成两截，

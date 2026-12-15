@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from typing import Any, Callable, Dict, List, Optional
 
-from .domain import AuditReport, ContextPack, RunReport
+from .domain import AuditReport, ChapterResult, ContextPack, RunReport
 from .engine.chapter import ChapterRunner
 from .engine.stages import DEFAULT_SEED, STAGES, create_project as _create_project, run_stage as _run_stage
 from .errors import AinovelError, ProjectError
@@ -48,6 +48,7 @@ def create_project(
     words_per_chapter: int = 1200,
     provider: str = "mock",
     force: bool = False,
+    demo: bool = False,
 ) -> Dict[str, Any]:
     return _create_project(
         project_dir,
@@ -57,6 +58,7 @@ def create_project(
         words_per_chapter=words_per_chapter,
         provider=provider,
         force=force,
+        demo=demo,
     )
 
 
@@ -149,7 +151,13 @@ def run(
     seed_text: Optional[str] = None,
     roles: Optional[Dict[str, Any]] = None,
     retrieval: Optional[Dict[str, Any]] = None,
+    continue_on_failure: bool = False,
 ) -> RunReport:
+    """按章跑闭环。
+
+    continue_on_failure=True（自检使用）时，单章失败或需要人工确认不会终止整轮，
+    失败的章节以 status=failed 记入报告，便于一次跑完全部章节。
+    """
     store = ProjectStore(project_dir)
     if not store.exists():
         create_project(store.root, seed_text or DEFAULT_SEED, provider=provider or "mock")
@@ -171,11 +179,18 @@ def run(
             report.stopped_reason = f"chapter {chapter}: {type(error).__name__}: {error}"
             if on_event:
                 on_event({"type": "chapter_failed", "chapter": chapter, "error": error.to_dict()})
+            report.chapters.append(ChapterResult(chapter=chapter, status="failed", committed=False,
+                                                message=f"{type(error).__name__}: {error}",
+                                                degraded=[f"chapter_failed:{type(error).__name__}"]))
+            if continue_on_failure:
+                continue
             break
         report.chapters.append(result)
         report.cost_usd += result.cost_usd
         if result.status in ("needs_review", "degraded"):
             report.stopped_reason = f"chapter {chapter}: {result.status}"
+            if continue_on_failure:
+                continue
             break
     report.elapsed_ms = int((time.monotonic() - started) * 1000)
     journal.append("run_finished", chapters=targets, cost_usd=round(report.cost_usd, 8),
@@ -186,7 +201,8 @@ def run(
 def run_stage(project_dir: str, stage: str, *, chapters: int = 3, words_per_chapter: int = 1200,
               genre: str = "悬疑", force: bool = False,
               provider: Optional[str] = None, use_llm: bool = True,
-              roles: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+              roles: Optional[Dict[str, Any]] = None,
+              demo: Optional[bool] = None) -> Dict[str, Any]:
     """单阶段重跑。use_llm=False 时只走确定性模板（离线/无密钥）。"""
     store = ProjectStore(project_dir)
     if not store.exists():
@@ -200,7 +216,7 @@ def run_stage(project_dir: str, stage: str, *, chapters: int = 3, words_per_chap
         router, _lock = build_router(store, provider=effective, journal=journal,
                                      roles_config=roles)
     return _run_stage(store, stage, chapters=chapters, words_per_chapter=words_per_chapter,
-                      genre=genre, force=force, router=router)
+                      genre=genre, force=force, router=router, demo=demo)
 
 
 def build_context(project_dir: str, chapter: int, *, budget: Optional[int] = None,

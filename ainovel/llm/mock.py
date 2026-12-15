@@ -360,7 +360,7 @@ class MockProvider:
                 raise error_for_kind("empty", "mock override 为空", provider=self.label, model=binding.model)
         elif task == "plan":
             text = _plan_json(meta)
-        elif task == "draft":
+        elif task == "draft" or task.startswith("segment"):
             text = self.draft_text if self.draft_text is not None else _draft_text(meta)
         elif task == "revise":
             text = _revise_json(meta)

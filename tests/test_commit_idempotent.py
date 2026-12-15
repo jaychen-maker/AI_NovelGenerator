@@ -60,7 +60,7 @@ def test_delta_projection_visible_after_commit(store):
     projection = bible.project_state(store.root, 1)
     assert projection["events"], "增量账本应能被投影出事件"
     assert projection["last_chapter"] == 1
-    assert len(projection["characters"]) >= 3
+    assert len(projection["characters"]) >= 2, "非 demo 项目只应出现真实设定人物"
 
 
 def test_commit_writes_summary_and_index(store):

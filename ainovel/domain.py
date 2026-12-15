@@ -197,6 +197,11 @@ class ChapterResult:
     words: int = 0
     cost_usd: float = 0.0
     elapsed_ms: int = 0
+    tokens: int = 0
+    calls: int = 0
+    segments: int = 0
+    needs_review: bool = False
+    review_codes: List[str] = field(default_factory=list)
     degraded: List[str] = field(default_factory=list)
     message: str = ""
 

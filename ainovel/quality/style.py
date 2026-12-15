@@ -4,6 +4,11 @@
 
 检查项：禁用词、平均句长、短句占比、比喻密度、连续同主语开头、
 段首重复、章末升华句。
+
+v0.7.1 校准：
+- 中文分句按「。！？!?…」与换行切分，换行不再被算进上一句；
+- 短句占比、比喻密度降为提示级（minor），只参与 AI 味评分，不再判死段落；
+- 情绪直说类命中（禁用词/升华句）按千字频率计分，见 detector.measure。
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..domain import Issue
 
-_SENT_RE = re.compile(r"[^。！？!?…]+[。！？!?…]?")
+_SENT_RE = re.compile(r"[^。！？!?…\n\r]+[。！？!?…]?")
 _PUNCT_RE = re.compile(r"[。！？!?…，、；：“”‘’\s（）()《》\-—…]")
 _PARA_SPLIT_RE = re.compile(r"\n\s*\n+")
 _PRONOUNS = ("他", "她", "它", "他们", "她们")
@@ -166,11 +171,12 @@ def check_style(text: str, profile: Dict[str, Any]) -> List[Issue]:
                 issues.append(
                     _issue(
                         "style.short_sentence_ratio",
-                        f"短句占比 {short_ratio:.2f}，低于下限 {min_ratio:.2f}",
+                        f"短句占比 {short_ratio:.2f}，低于建议值 {min_ratio:.2f}（仅提示）",
                         idx,
                         (start, end),
                         para,
                         f"在这一段加一个 {short_limit} 字以内的短句",
+                        severity="minor",
                     )
                 )
                 flagged += 1
@@ -196,11 +202,12 @@ def check_style(text: str, profile: Dict[str, Any]) -> List[Issue]:
             issues.append(
                 _issue(
                     "style.metaphor_density",
-                    f"比喻密度 {density:.1f}/千字，超过上限 {max_per_1000:.0f}/千字",
+                    f"比喻密度 {density:.1f}/千字，超过建议值 {max_per_1000:.0f}/千字（仅提示）",
                     idx,
                     (start, end),
                     para,
                     "删掉公共意象比喻，改成具体动作或器物细节",
+                    severity="minor",
                 )
             )
 

@@ -51,6 +51,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         words_per_chapter=args.words,
         provider=args.provider,
         force=args.force,
+        demo=args.demo,
     )
     _print(result)
     return 0
@@ -141,6 +142,8 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--count", type=int, default=3, help="章表章数")
     init.add_argument("--words", type=int, default=1200, help="每章目标字数")
     init.add_argument("--provider", default="mock", help="mock | local | cloud | 具体 binding 名")
+    init.add_argument("--demo", action="store_true",
+                      help="显式离线示例项目：允许内置示例人物/地点（仅限临时目录）")
     init.add_argument("--force", action="store_true")
     init.set_defaults(func=cmd_init)
 

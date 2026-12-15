@@ -7,6 +7,9 @@
 
 每轮记录：目标段落数、实际替换段数、修订前后指标与 AI 味分数，
 由调用方落盘到 drafts/NNNN.style.json。
+
+v0.7.1：文风/检测类问题只作为提示与评分信号，`_blocking` 永不把它们当成
+阻塞项；两轮后仍有文风问题由调用方带 needs_review 提交。
 """
 
 from __future__ import annotations
@@ -74,7 +77,9 @@ class StyleLoop:
         return [i for i in issues if self.gate(i)]
 
     def _blocking(self, issues: List[Issue]) -> List[Issue]:
-        return [i for i in self._targets(issues) if i.blocking]
+        """v0.7.1：style/detect 类问题最高 major，但永不阻塞成稿。"""
+        return [i for i in self._targets(issues)
+                if i.blocking and i.kind not in ("style", "detect")]
 
     def run(self, text: str, issues: List[Issue], revise: ReviseFn) -> StyleLoopResult:
         current_text = text

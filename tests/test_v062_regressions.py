@@ -203,4 +203,4 @@ def test_docs_report_measured_size_and_current_version():
     assert read_text(os.path.join(ROOT, "requirements.txt")).find("706") >= 0
     assert "706" in read_text(os.path.join(ROOT, "README_v0.6.md"))
     assert "706" in read_text(os.path.join(ROOT, "使用说明.md"))
-    assert __version__ == "0.7.0"
+    assert __version__ == "0.7.1"

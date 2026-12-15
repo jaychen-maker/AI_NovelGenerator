@@ -11,8 +11,8 @@ from ainovel import api
 from ainovel.retrieval import index_chapter, index_status, rebuild, search
 from ainovel.store.project import ProjectStore
 
-TEXT = ("青石巷的檐水还在滴。沈砚把铜钥匙收进袖口，指腹在封口上蹭了一下。廊下没人。\n\n"
-        "门从里面推开。阿棠站在半步外，肩膀抵着门框。“你来晚了。”沈砚没接话，把伞靠在墙边。")
+TEXT = ("河沿老宅的檐水还在滴。陆青把铜钥匙收进袖口，指腹在封口上蹭了一下。廊下没人。\n\n"
+        "门从里面推开。阿禾站在半步外，肩膀抵着门框。“你来晚了。”陆青没接话，把伞靠在墙边。")
 
 
 def _vector_rows(project_dir, collection="chapters"):
@@ -22,15 +22,15 @@ def _vector_rows(project_dir, collection="chapters"):
 
 
 def test_same_chapter_reindex_is_idempotent(project_dir, store):
-    meta = {"cast": ["沈砚", "阿棠"], "scene": "青石巷顾宅", "title": "檀香"}
+    meta = {"cast": ["陆青", "阿禾"], "scene": "河沿老宅", "title": "灯影"}
     long_text = "\n\n".join(TEXT for _ in range(6))
     index_chapter(store, 1, long_text, meta)
     first = _vector_rows(project_dir)
     assert len(first) >= 2
     assert all(row["metadata"]["chapter"] == 1 for row in first)
     assert all(row["metadata"]["type"] == "chapter" for row in first)
-    assert all(row["metadata"]["cast"] == "沈砚,阿棠" for row in first)
-    assert all(row["metadata"]["scene"] == "青石巷顾宅" for row in first)
+    assert all(row["metadata"]["cast"] == "陆青,阿禾" for row in first)
+    assert all(row["metadata"]["scene"] == "河沿老宅" for row in first)
 
     index_chapter(store, 1, long_text, meta)
     second = _vector_rows(project_dir)
@@ -45,14 +45,14 @@ def test_same_chapter_reindex_is_idempotent(project_dir, store):
 
 
 def test_search_returns_metadata_and_filters_future_chapters(project_dir, store):
-    meta = {"cast": ["沈砚"], "scene": "青石巷顾宅", "title": "檀香"}
+    meta = {"cast": ["陆青"], "scene": "河沿老宅", "title": "灯影"}
     index_chapter(store, 1, TEXT, meta)
 
-    future = search(store, "青石巷 檀香 沈砚", chapter=1)
+    future = search(store, "河沿 灯影 陆青", chapter=1)
     chapter_hits = [hit for hit in future.hits if hit["collection"] == "chapters"]
     assert chapter_hits == [], "第 1 章不能召回自身"
 
-    later = search(store, "青石巷 铜钥匙 沈砚", chapter=2)
+    later = search(store, "河沿 铜钥匙 陆青", chapter=2)
     assert later.backend == "local"
     assert later.hits
     chapter_hits = [hit for hit in later.hits if hit["collection"] == "chapters"]
@@ -64,19 +64,19 @@ def test_search_returns_metadata_and_filters_future_chapters(project_dir, store)
 def test_settings_and_knowledge_collections(project_dir, store):
     knowledge_dir = os.path.join(project_dir, "knowledge")
     os.makedirs(knowledge_dir, exist_ok=True)
-    with open(os.path.join(knowledge_dir, "檀香考.md"), "w", encoding="utf-8") as f:
-        f.write("檀香只随南洋商船入城，本城半年只到过一批。\n")
+    with open(os.path.join(knowledge_dir, "灯油考.md"), "w", encoding="utf-8") as f:
+        f.write("灯油只随商船入城，本城半年只到过一批。\n")
 
     state = rebuild(store, reason="test")
     assert state["ok"] is True
     assert state["collections"]["settings"] > 0
     assert state["collections"]["knowledge"] > 0
 
-    result = search(store, "南洋商船 檀香", chapter=99)
+    result = search(store, "商船 灯油", chapter=99)
     kinds = {hit["type"] for hit in result.hits}
     assert "knowledge" in kinds
     knowledge_hit = next(hit for hit in result.hits if hit["type"] == "knowledge")
-    assert knowledge_hit["source"] == "knowledge/檀香考.md"
+    assert knowledge_hit["source"] == "knowledge/灯油考.md"
 
 
 def test_keyword_backend_is_kept_as_fallback(project_dir, store):
@@ -85,7 +85,7 @@ def test_keyword_backend_is_kept_as_fallback(project_dir, store):
     project["settings"]["retrieval"]["backend"] = "keyword"
     store.save(project)
 
-    result = search(store, "檀香 沈砚", chapter=2)
+    result = search(store, "主角", chapter=2)
     assert result.backend == "keyword"
     assert result.hits
     assert result.degraded, "降级必须留下原因"

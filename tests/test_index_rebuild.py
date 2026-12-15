@@ -30,7 +30,7 @@ def test_signature_change_triggers_rebuild(project_dir, store):
     _switch_embedding(store, "ainovel-hash-256", 256)
 
     # 检索发现签名不一致：先回退关键词，不拿旧向量硬算
-    stale = search(store, "檀香 沈砚", chapter=3)
+    stale = search(store, "主角", chapter=3)
     assert stale.backend == "keyword"
     assert any("index_stale" in note for note in stale.degraded)
 
@@ -45,7 +45,7 @@ def test_signature_change_triggers_rebuild(project_dir, store):
     assert after["embedding"]["model"] == "ainovel-hash-256"
     assert after["embedding"]["dim"] == 256
 
-    fresh = search(store, "檀香 沈砚", chapter=3)
+    fresh = search(store, "主角", chapter=3)
     assert fresh.backend == "local"
 
 
@@ -71,6 +71,6 @@ def test_chroma_backend_when_available(project_dir, store):
     assert state["backend"] == "chroma"
     assert index_status(store)["backend"] == "chroma"
 
-    result = search(store, "檀香 沈砚", chapter=2)
+    result = search(store, "主角", chapter=2)
     assert result.backend == "chroma"
     assert result.hits

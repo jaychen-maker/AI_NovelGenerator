@@ -37,7 +37,7 @@ DEFAULT_RETRIEVAL: Dict[str, Any] = {
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "language": "zh",
-    "word_target": 1500,
+    "word_target": 1200,
     "context_window": 32768,
     "reserved_output": 4096,
     "safety_ratio": 0.05,
@@ -233,6 +233,15 @@ class ProjectStore:
 
     def seed_text(self) -> str:
         return read_text(self.paths.seed_md).strip()
+
+    def is_demo(self) -> bool:
+        """显式 `--demo` 创建的临时项目才允许出现内置示例人物/地点。"""
+        if self._project is not None:
+            return bool(self._project.get("demo"))
+        try:
+            return bool(self.load().get("demo"))
+        except ProjectError:
+            return False
 
     # ------------------------------------------------------------------ 大纲
     def outline_seed(self) -> Dict[str, Any]:

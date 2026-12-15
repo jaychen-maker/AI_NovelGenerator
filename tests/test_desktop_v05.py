@@ -42,12 +42,12 @@ def test_bible_edit_saves_and_validation_blocks_bad_entry(user_window, project_d
     page = user_window.bible_page
     user_window.show_page("bible")
     page.refresh()
-    assert page.overview["counts"]["characters"] == 4
-    assert page.overview["counts"]["rules"] == 5
-    assert page.overview["counts"]["threads"] == 2
+    assert page.overview["counts"]["characters"] == 2
+    assert page.overview["counts"]["rules"] == 2
+    assert page.overview["counts"]["threads"] == 3
 
     assert page.select_category("characters")
-    assert page.item_list.count() == 4
+    assert page.item_list.count() == 2
     page.item_list.setCurrentRow(0)
     payload = json.loads(page.editor.toPlainText())
     payload["status"] = "missing"

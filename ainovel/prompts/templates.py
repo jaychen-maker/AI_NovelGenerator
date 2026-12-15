@@ -61,6 +61,24 @@ def draft_prompt(context_text: str, chapter: int, word_target: int) -> str:
     )
 
 
+def segment_prompt(context_text: str, chapter: int, index: int, total: int,
+                   beat: Dict[str, Any], previous_tail: str, word_target: int) -> str:
+    """分段写作（v0.7.1）：一次只写一个节拍，便于小模型稳定产出 600–900 字。"""
+    beat_text = "；".join(str(beat.get(key)) for key in ("goal", "action", "turn")
+                          if beat.get(key)) or str(beat)
+    return (
+        f"{context_text}\n\n"
+        f"写作要求：只写第 {chapter} 章的第 {index}/{total} 个节拍，"
+        f"约 {word_target} 字（不要少于 600 字，不要超过 900 字）。\n"
+        f"【本节拍】{beat_text}\n"
+        f"【上一段结尾】{previous_tail or '（本章开头，直接进入场景）'}\n"
+        "1. 只写本节拍，不加标题、不分节、不总结全章、不提前收束。\n"
+        "2. 与上一段自然衔接；写具体动作、器物、声音与空间关系，情绪只写身体反应和台词。\n"
+        "3. 结尾停在一个动作或一句台词上，给下一拍留入口。\n"
+        "现在开始写："
+    )
+
+
 def audit_prompt(chapter: int, text: str, facts_text: str) -> str:
     return (
         f"审校第 {chapter} 章正文。\n【已知事实】\n{facts_text}\n\n【正文】\n{text}\n\n"
