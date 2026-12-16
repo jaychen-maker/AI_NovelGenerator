@@ -8,5 +8,5 @@
 - 事实层写入统一经过 store/bible.py（复用 novel_generator.story_bible 的增量账本）。
 """
 
-__version__ = "0.7.5"
+__version__ = "0.7.6"
 __all__ = ["__version__"]

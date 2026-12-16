@@ -66,6 +66,8 @@ from .extract import DeltaExtractor
 from .indexer import build_query, update_index
 
 PROMPT_VERSION = "ainovel-v0.7.2"
+# v0.7.6：规则集版本。新增/调整规则时改这里，旧的 audit/revise 缓存自动失效
+RULE_SET_VERSION = "rules-v0.7.6"
 # v0.7.2：只有这些硬规则能阻断提交；审校/文风类一律只记 needs_review
 HARD_GATE_CODES = {"rule.dead_character", "rule.item_unavailable",
                    "rule.location_teleport", "rule.time_regression"}
@@ -182,7 +184,8 @@ class ChapterRunner:
 
         # 4) rule_check + audit
         report = self._ensure_audit(chapter, text, plan_row, prev_plan, draft_hash, degraded)
-        self._mark(state, "audit", draft_hash, artifact=store.paths.audit_json(chapter))
+        self._mark(state, "audit", draft_hash, artifact=store.paths.audit_json(chapter),
+                   rules=RULE_SET_VERSION)
         state["status"] = "audited"
         self._save_state(chapter, state)
         if stop_after == "audit":
@@ -210,8 +213,9 @@ class ChapterRunner:
             report = self._detect(chapter, text, plan_row, prev_plan, degraded, with_llm=False)
             report.issues.extend(reviewer_issues)
         draft_hash = sha1_of(text)
-        self._mark(state, "revise", draft_hash, rounds=revisions)
-        self._mark(state, "audit", draft_hash, artifact=store.paths.audit_json(chapter))
+        self._mark(state, "revise", draft_hash, rounds=revisions, rules=RULE_SET_VERSION)
+        self._mark(state, "audit", draft_hash, artifact=store.paths.audit_json(chapter),
+                   rules=RULE_SET_VERSION)
         self._save_state(chapter, state)
         if stop_after == "revise":
             return self._result(chapter, state, started, calls_before=calls_before, words=count_cjk_words(text),
@@ -818,7 +822,8 @@ class ChapterRunner:
         state = self.store.chapter_state(chapter)
         step = (state.get("steps") or {}).get("audit") or {}
         path = self.store.paths.audit_json(chapter)
-        if step.get("hash") == draft_hash and os.path.exists(path):
+        if step.get("hash") == draft_hash and step.get("rules") == RULE_SET_VERSION \
+                and os.path.exists(path):
             saved = read_json(path, {}) or {}
             return self._report_from_dict(chapter, saved)
 
@@ -951,11 +956,16 @@ class ChapterRunner:
         step = (state.get("steps") or {}).get("revise") or {}
         audit_path = self.store.paths.audit_json(chapter)
         style_path = self.store.paths.p("drafts", f"{chapter:04d}.style.json")
-        if (step.get("hash") == sha1_of(text) and os.path.exists(audit_path)
-                and os.path.exists(style_path)):
-            saved = read_json(audit_path, {}) or {}
-            if saved:
-                return text, self._report_from_dict(chapter, saved), int(step.get("rounds") or 0)
+        saved_audit = read_json(audit_path, {}) or {}
+        # v0.7.6：缓存键要带上问题签名，否则新规则（如称谓检查）加了也不会重跑修订
+        current_sig = sorted((i.code, i.paragraph, i.severity) for i in report.issues)
+        saved_sig = sorted((i.get("code"), i.get("paragraph"), i.get("severity"))
+                           for i in saved_audit.get("issues") or [] if isinstance(i, dict))
+        if (step.get("hash") == sha1_of(text) and step.get("rules") == RULE_SET_VERSION
+                and current_sig == saved_sig
+                and os.path.exists(audit_path) and os.path.exists(style_path)):
+            if saved_audit:
+                return text, self._report_from_dict(chapter, saved_audit), int(step.get("rounds") or 0)
 
         threshold = float(self.settings.get("style_max_ai_score") or 35)
         revised_indices: set = set()
@@ -1009,7 +1019,7 @@ class ChapterRunner:
             return new_text, replaced, new_report.issues
 
         loop = StyleLoop(profile=self.style_profile, max_rounds=max_rounds, threshold=threshold,
-                         gate=lambda issue: issue.paragraph is not None)
+                         gate=lambda issue: self._revisable(issue))
         result = loop.run(text, report.issues, revise_once)
 
         final_report = AuditReport(chapter=chapter, issues=result.issues, checked_at=now_iso(),
@@ -1224,6 +1234,17 @@ class ChapterRunner:
 
     def _mark(self, state: Dict[str, Any], name: str, hash_value: str, **extra: Any) -> None:
         state.setdefault("steps", {})[name] = {"hash": hash_value, "at": now_iso(), **extra}
+
+    @staticmethod
+    def _revisable(issue: Issue) -> bool:
+        """v0.7.6：带段号的问题都能进定向修订，唯独硬规则阻断项不自动改写。
+
+        死者出场、道具不可用、地点瞬移、时间倒退属于事实冲突，改一句话解决不了，
+        交给人工处理；`rule.unknown_address_term` 这类可定位的非阻断规则照常修订。
+        """
+        if issue.paragraph is None:
+            return False
+        return not (issue.kind == "rule" and issue.code in HARD_GATE_CODES)
 
     @staticmethod
     def _should_gate(issue: Issue) -> bool:

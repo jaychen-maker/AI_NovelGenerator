@@ -2,9 +2,14 @@
 
 [中文文档](./README_zh-CN.md) | English
 
-> **Current version: v0.7.5.** The maintained app is the PySide6 desktop client +
+> **Current version: v0.7.6.** The maintained app is the PySide6 desktop client +
 > `ainovel` engine. See **[README_v0.6.md](./README_v0.6.md)** and
 > **[使用说明.md](./使用说明.md)** for the current install, features, and tests.
+> v0.7.6 lets located non-blocking rule issues (e.g. `rule.unknown_address_term`)
+> enter the targeted revision loop, while hard rules (dead character, item
+> unavailable, location teleport, time regression) still pause commit. The rule-set
+> version now invalidates stale audit/revise caches, and the report keeps a single
+> paragraph-located `repeats` list (the 6-gram `repeated_phrases` field is gone).
 > v0.7.5 fixes five engineering issues found reading real 3B output: prompt tails
 > like「现在开始写：」are filtered out of the prose; chapter context gains an
 > identity-facts block and the reviewer flags invented address terms

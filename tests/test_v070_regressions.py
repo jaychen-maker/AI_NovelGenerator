@@ -424,7 +424,8 @@ def test_selftest_writes_report_with_local_http(mock_server, tmp_path):
         assert "total" in item["rule_violations"]
         assert item["dialogue"]["sentences"] > 0
         assert "threads_open" in item["ledger"]
-        assert isinstance(item["repeated_phrases"], list)
+        assert isinstance(item["repeats"], list)
+        assert "repeated_phrases" not in item
         assert item["text"].strip()
 
     degraded = " ".join(result["degraded"])
@@ -535,5 +536,5 @@ def test_version_is_v070():
     import ainovel
     import desktop
 
-    assert ainovel.__version__ == "0.7.5"
-    assert desktop.__version__ == "0.7.5"
+    assert ainovel.__version__ == "0.7.6"
+    assert desktop.__version__ == "0.7.6"

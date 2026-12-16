@@ -26,7 +26,6 @@ import re
 import sys
 import time
 import zipfile
-from collections import Counter
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -166,19 +165,6 @@ def failure_hint(category: str) -> str:
 _PUNCT_RE = re.compile(r"[，。！？、；：“”‘’…—（）()《》〈〉\s·]")
 
 
-def repeated_phrases(text: str, *, size: int = 6, minimum: int = 3,
-                     limit: int = 5) -> List[Dict[str, Any]]:
-    """找出反复出现的 6 字片段（去掉标点后），用于人工判断车轱辘话。"""
-    clean = _PUNCT_RE.sub("", text or "")
-    if len(clean) < size * minimum:
-        return []
-    counter = Counter(clean[index:index + size] for index in range(len(clean) - size + 1))
-    rows = [{"phrase": phrase, "count": count}
-            for phrase, count in counter.items() if count >= minimum]
-    rows.sort(key=lambda item: (-item["count"], item["phrase"]))
-    return rows[:limit]
-
-
 def dialogue_stats(text: str) -> Dict[str, Any]:
     """对话长度分布：只看以引号开头的句子。"""
     sentences = [sentence for _start, _end, sentence in style_checks.split_sentences(text or "")]
@@ -291,7 +277,6 @@ def chapter_metrics(project_dir: str, chapter: int, *, profile: Dict[str, Any],
         "ai_score_reason": ai_reason,
         "ai_level": metrics.get("level") if ai_score is not None else "unavailable",
         "style_metrics": metrics,
-        "repeated_phrases": repeated_phrases(text),
         "repeats": style_checks.repetition_report(text),
         "dialogue": dialogue_stats(text),
         "ledger": ledger_snapshot(project_dir, chapter),
@@ -642,11 +627,11 @@ def build_report_html(result: Dict[str, Any]) -> str:
     rows = []
     for item in result.get("chapters") or []:
         ledger = item.get("ledger") or {}
-        repeated = "、".join(f"{row['phrase']}×{row['count']}" for row in
-                             (item.get("repeated_phrases") or [])) or "—"
+        # v0.7.6：只保留一套带段号的复读清单，不再叠加 6-gram 词频
         repeats = item.get("repeats") or []
-        if repeats:
-            repeated += f"；复读 {len(repeats)} 条"
+        repeated = "；".join(
+            f"{row.get('text')}（第{int(row.get('paragraph') or 0) + 1}段）"
+            for row in repeats[:5]) or "—"
         if isinstance(item.get("ai_score"), (int, float)):
             ai_cell = f"{item['ai_score']}（{_esc(item['ai_level'])}）"
         else:
@@ -801,7 +786,7 @@ def build_report_html(result: Dict[str, Any]) -> str:
 <h2>三、每章指标</h2>
 <table>
 <tr><th>章</th><th>状态</th><th>字数</th><th>耗时(ms)</th><th>分段 / tokens</th><th>规则违规</th><th>文风问题</th>
-<th>AI 味</th><th>重复短语</th><th>对话句/总句</th><th>伏笔</th></tr>
+<th>AI 味</th><th>复读（带段号）</th><th>对话句/总句</th><th>伏笔</th></tr>
 {chapter_rows}
 </table>
 
