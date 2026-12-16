@@ -253,6 +253,16 @@ def chapter_metrics(project_dir: str, chapter: int, *, profile: Dict[str, Any],
     style_issues = [issue for issue in audit_issues if issue.kind in ("style", "detect")]
     metrics = detector.measure(text, profile, audit_issues)
     degraded = list(getattr(result, "degraded", None) or [])
+    # v0.7.5：文风检测超时/全部失败时不把规则分当结果（避免假分数参与均值）
+    unavailable = [str(item) for item in list(degraded) + list(audit_degraded)
+                   if "style_detect_unavailable" in str(item) or "style_detect_timeout" in str(item)]
+    ai_score: Optional[int] = metrics.get("score")
+    ai_status = "ok"
+    ai_reason = ""
+    if unavailable and text:
+        ai_score = None
+        ai_status = "unavailable"
+        ai_reason = "文风检测不可用（超时/失败），未把规则分当结果"
     return {
         "chapter": chapter,
         "status": str(getattr(result, "status", "")),
@@ -276,10 +286,13 @@ def chapter_metrics(project_dir: str, chapter: int, *, profile: Dict[str, Any],
             "codes": sorted({issue.code for issue in rule_issues}),
         },
         "style_issues": len(style_issues),
-        "ai_score": metrics.get("score"),
-        "ai_level": metrics.get("level"),
+        "ai_score": ai_score,
+        "ai_score_status": ai_status,
+        "ai_score_reason": ai_reason,
+        "ai_level": metrics.get("level") if ai_score is not None else "unavailable",
         "style_metrics": metrics,
         "repeated_phrases": repeated_phrases(text),
+        "repeats": style_checks.repetition_report(text),
         "dialogue": dialogue_stats(text),
         "ledger": ledger_snapshot(project_dir, chapter),
         "degraded": degraded,
@@ -544,8 +557,14 @@ def run_selftest(
         "elapsed_ms": int((time.monotonic() - started) * 1000),
         "cost_usd": round(sum(item["cost_usd"] for item in result["chapters"]), 8),
         "rule_violations": sum(item["rule_violations"]["total"] for item in texts),
-        "ai_score_avg": round(sum(int(item["ai_score"] or 0) for item in texts) / len(texts), 1)
-        if texts else 0,
+        "ai_score_avg": (
+            round(sum(int(item["ai_score"]) for item in texts
+                      if isinstance(item.get("ai_score"), (int, float))) /
+                  max(1, sum(1 for item in texts if isinstance(item.get("ai_score"), (int, float)))), 1)
+            if any(isinstance(item.get("ai_score"), (int, float)) for item in texts) else None
+        ),
+        "ai_score_unavailable": sum(1 for item in texts
+                                    if item.get("ai_score_status") == "unavailable"),
         "tokens": sum(int(item.get("tokens") or 0) for item in result["chapters"]),
         "calls": sum(int(item.get("calls") or 0) for item in result["chapters"]),
         "segments": sum(int(item.get("segments") or 0) for item in result["chapters"]),
@@ -625,6 +644,13 @@ def build_report_html(result: Dict[str, Any]) -> str:
         ledger = item.get("ledger") or {}
         repeated = "、".join(f"{row['phrase']}×{row['count']}" for row in
                              (item.get("repeated_phrases") or [])) or "—"
+        repeats = item.get("repeats") or []
+        if repeats:
+            repeated += f"；复读 {len(repeats)} 条"
+        if isinstance(item.get("ai_score"), (int, float)):
+            ai_cell = f"{item['ai_score']}（{_esc(item['ai_level'])}）"
+        else:
+            ai_cell = "不可用（超时）"
         rows.append(
             "<tr>"
             f"<td>{item['chapter']}</td>"
@@ -634,7 +660,7 @@ def build_report_html(result: Dict[str, Any]) -> str:
             f"<td>{item.get('segments', 0)} 段 / {item.get('tokens', 0)} tok</td>"
             f"<td>{item['rule_violations']['total']}</td>"
             f"<td>{item['style_issues']}</td>"
-            f"<td>{item['ai_score']}（{_esc(item['ai_level'])}）</td>"
+            f"<td>{ai_cell}</td>"
             f"<td>{_esc(repeated)}</td>"
             f"<td>{item['dialogue']['dialogue_sentences']}/{item['dialogue']['sentences']}"
             f"（均 {item['dialogue']['avg_len']} 字）</td>"
@@ -762,7 +788,7 @@ def build_report_html(result: Dict[str, Any]) -> str:
   <p>测试连接：{_esc(connection_text)}</p>
   <p>章数：{totals.get('chapters', 0)}　成功：{totals.get('committed', 0)}　
      总字数：{totals.get('words', 0)}　规则违规：{totals.get('rule_violations', 0)}　
-     平均 AI 味：{totals.get('ai_score_avg', 0)}</p>
+     平均 AI 味：{totals.get('ai_score_avg') if totals.get('ai_score_avg') is not None else '不可用（超时）'}</p>
 </div>
 {warnings_block}
 

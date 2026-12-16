@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -29,6 +30,7 @@ ALLOWED_STATE_FIELDS = {
     "location",
     "body_state",
     "psychology",
+    "emotional_state",
     "description",
     "arc_stage",
     "last_seen_chapter",
@@ -276,8 +278,59 @@ def repair_extraction(data: Any, *, chapter: int,
     return fixed, notes
 
 
+_EMOTION_WORDS = (
+    "紧张", "慌乱", "愤怒", "害怕", "恐惧", "开心", "高兴", "焦急", "不安", "激动",
+    "悲伤", "兴奋", "惊讶", "羞愧", "得意", "失落", "绝望", "委屈", "烦躁", "焦虑",
+)
+
+
+def _split_body_state(value: Any) -> Tuple[str, str, List[str]]:
+    """v0.7.5：body_state 只留身体状态；情绪词拆出来移到 emotional_state。"""
+    text = str(value or "").strip()
+    if not text:
+        return "", "", []
+    body: List[str] = []
+    emotion: List[str] = []
+    hits: List[str] = []
+    for clause in re.split(r"[，,、；;。]", text):
+        clause = clause.strip()
+        if not clause:
+            continue
+        found = [word for word in _EMOTION_WORDS if word in clause]
+        if found:
+            emotion.append(clause)
+            hits.extend(word for word in found if word not in hits)
+        else:
+            body.append(clause)
+    return "，".join(body), "，".join(emotion), hits
+
+
+def _participants_fallback(plan_row: Optional[Dict[str, Any]], chars: Dict[str, str],
+                           summary: str, text: str) -> List[str]:
+    """participants 为空时回退：本章 cast → 事件摘要/正文里出现的人名。"""
+    resolved: List[str] = []
+    cast = (plan_row or {}).get("characters_involved") or (plan_row or {}).get("cast") or []
+    for item in cast:
+        char_id = chars.get(str(item))
+        if char_id and char_id not in resolved:
+            resolved.append(char_id)
+    if resolved:
+        return resolved
+    blob = f"{summary} {text or ''}"
+    names = {name: char_id for name, char_id in chars.items()
+             if re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", str(name))}
+    for name in sorted(names, key=len, reverse=True):
+        if name in blob and names[name] not in resolved:
+            resolved.append(names[name])
+    return resolved
+
+
 def normalize_delta(data: Dict[str, Any], chapter: int, *, source: str = "llm",
-                    projection: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                    projection: Optional[Dict[str, Any]] = None,
+                    plan_row: Optional[Dict[str, Any]] = None,
+                    text: str = "",
+                    notes: Optional[List[str]] = None) -> Dict[str, Any]:
+    notes = notes if notes is not None else []
     payload = {key: data.get(key) for key in (
         "events", "state_changes", "relation_changes", "new_entities", "threads", "world_claims",
     ) if key in data}
@@ -291,19 +344,47 @@ def normalize_delta(data: Dict[str, Any], chapter: int, *, source: str = "llm",
     # v0.7.2：participants 里的「未知」解析为 cast，解析不到就丢弃
     chars = _character_ids(projection or {})
     for event in payload["events"]:
-        if not isinstance(event, dict) or not isinstance(event.get("participants"), list):
+        if not isinstance(event, dict):
             continue
         cleaned: List[str] = []
-        for item in event["participants"]:
-            key = str(item or "").strip()
-            if not key or key.lower() in ("未知", "unknown", "?", "none", "null"):
-                continue
-            resolved = chars.get(key)
-            if resolved is None and projection:
-                continue
-            if resolved and resolved not in cleaned:
-                cleaned.append(resolved)
+        if isinstance(event.get("participants"), list):
+            for item in event["participants"]:
+                key = str(item or "").strip()
+                if not key or key.lower() in ("未知", "unknown", "?", "none", "null"):
+                    continue
+                resolved = chars.get(key)
+                if resolved is None and projection:
+                    continue
+                if resolved and resolved not in cleaned:
+                    cleaned.append(resolved)
+        if not cleaned:
+            # v0.7.5：cast 非空时不得写 []，回退到本章 cast 或摘要里的人名
+            fallback = _participants_fallback(plan_row, chars, str(event.get("summary") or ""), text)
+            if fallback:
+                cleaned = fallback
+                notes.append("participants_fallback")
         event["participants"] = cleaned
+
+    # v0.7.5：body_state 只许身体状态，情绪词移到 emotional_state 或丢弃
+    changes: List[Dict[str, Any]] = []
+    for change in payload["state_changes"]:
+        if not isinstance(change, dict):
+            continue
+        if str(change.get("field") or "") != "body_state":
+            changes.append(change)
+            continue
+        body, emotion, hits = _split_body_state(change.get("to"))
+        if hits:
+            notes.append("body_state_invalid:" + "、".join(hits))
+            if body:
+                changes.append({**change, "to": body})
+            if emotion:
+                changes.append({**change, "field": "emotional_state", "to": emotion})
+            continue
+        if not body:
+            continue
+        changes.append(change)
+    payload["state_changes"] = changes
     payload["source"] = source
     return payload
 
@@ -333,6 +414,9 @@ def deterministic_delta(chapter: int, plan_row: Dict[str, Any],
         resolved = chars.get(key)
         if resolved and resolved not in participants:
             participants.append(resolved)
+    if not participants:
+        # cast 非空时不得写 []：解析不到 id 就保留原始姓名
+        participants = [str(item) for item in cast if str(item).strip()][:4]
 
     state_changes = [
         {
@@ -448,7 +532,8 @@ class DeltaExtractor:
                 outcome.degraded.append("extract_schema_invalid")
                 continue
 
-            delta = normalize_delta(data, chapter, projection=projection)
+            delta = normalize_delta(data, chapter, projection=projection, plan_row=plan_row,
+                                    text=text, notes=outcome.degraded)
             ledger_errors = [i for i in bible.validate_delta(delta) if i.get("level") == "ERROR"]
             if ledger_errors:
                 outcome.errors.append("ledger:" + str(ledger_errors[:3]))
@@ -466,7 +551,8 @@ class DeltaExtractor:
                 problems = validate_extraction(repaired, chapter=chapter, projection=projection)
                 if not problems:
                     delta = normalize_delta(repaired, chapter, source="llm_repaired",
-                                            projection=projection)
+                                            projection=projection, plan_row=plan_row,
+                                            text=text, notes=outcome.degraded)
                     ledger_errors = [i for i in bible.validate_delta(delta) if i.get("level") == "ERROR"]
                     if not ledger_errors:
                         outcome.delta = delta

@@ -49,6 +49,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "table_chunk_size": 3,
     "retrieval": DEFAULT_RETRIEVAL,
     "style_max_ai_score": 35,
+    # v0.7.5：文风检测超时与输出上限可配，避免小模型把整章卡死
+    "style_detect_timeout": 180,
+    "style_detect_max_tokens": 600,
 }
 
 

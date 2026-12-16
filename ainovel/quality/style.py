@@ -296,6 +296,84 @@ def check_style(text: str, profile: Dict[str, Any]) -> List[Issue]:
             )
         )
 
+    # 8) 复读清单（v0.7.5）：精确重复句 + 8-gram 重复片段，带段号供定向修订
+    issues.extend(check_repetition(text))
+
+    return issues
+
+
+def repetition_report(text: str, *, ngram: int = 8, limit: int = 8) -> List[Dict[str, Any]]:
+    """复读清单：精确重复句与 8-gram 重复片段，每条都带段号。"""
+    paragraphs = split_paragraphs(text or "")
+    if not paragraphs:
+        return []
+    rows: List[Dict[str, Any]] = []
+    seen_sentences: Dict[str, int] = {}
+    for index, (_start, _end, para) in enumerate(paragraphs):
+        for _s, _e, sentence in split_sentences(para):
+            key = _PUNCT_RE.sub("", sentence)
+            if len(key) < 8:
+                continue
+            if key in seen_sentences:
+                rows.append({
+                    "kind": "sentence",
+                    "text": sentence[:60],
+                    "paragraph": index,
+                    "first": seen_sentences[key],
+                })
+            else:
+                seen_sentences[key] = index
+    grams: Dict[str, List[int]] = {}
+    for index, (_start, _end, para) in enumerate(paragraphs):
+        chars = _PUNCT_RE.sub("", para)
+        if len(chars) < ngram:
+            continue
+        for offset in range(len(chars) - ngram + 1):
+            bucket = grams.setdefault(chars[offset:offset + ngram], [])
+            if not bucket or bucket[-1] != index:
+                bucket.append(index)
+    repeated = [(gram, places) for gram, places in grams.items() if len(places) > 1]
+    repeated.sort(key=lambda item: (-len(item[1]), item[0]))
+    for gram, places in repeated[:limit]:
+        rows.append({
+            "kind": "ngram",
+            "text": gram,
+            "paragraph": places[-1],
+            "paragraphs": places,
+        })
+    return rows[:limit + 4]
+
+
+def check_repetition(text: str, *, limit: int = 6) -> List[Issue]:
+    """把复读清单转成可定位的 minor 问题，供修订环节定点改写。"""
+    paragraphs = split_paragraphs(text or "")
+    issues: List[Issue] = []
+    seen: set = set()
+    for row in repetition_report(text)[:limit]:
+        index = int(row.get("paragraph") or 0)
+        if index >= len(paragraphs) or index in seen:
+            continue
+        seen.add(index)
+        start, end, _para = paragraphs[index]
+        if row["kind"] == "sentence":
+            first = int(row.get("first") or 0) + 1
+            message = f"复读：这句话与第 {first} 段几乎完全相同"
+            code = "style.repeated_sentence"
+        else:
+            places = "、".join(str(int(p) + 1) for p in (row.get("paragraphs") or []))
+            message = f"复读：8 字片段「{row.get('text')}」在第 {places} 段重复出现"
+            code = "style.repeated_ngram"
+        issues.append(
+            _issue(
+                code,
+                message,
+                index,
+                (start, min(end, start + 60)),
+                str(row.get("text") or "")[:120],
+                "删掉重复句，换成新信息或新动作",
+                severity="minor",
+            )
+        )
     return issues
 
 

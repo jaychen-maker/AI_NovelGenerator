@@ -136,6 +136,13 @@ class _Handler(BaseHTTPRequestHandler):
                 messages = payload.get("messages") or []
                 user = next((item.get("content") or "" for item in messages
                              if item.get("role") == "user"), "")
+                if "以文风质检员身份检查" in user or "审校第" in user:
+                    # v0.7.5：审校/文风角色必须回合法 JSON，否则 ai_score 判 unavailable
+                    return self._send(200, {
+                        "choices": [{"message": {"content": json.dumps({"issues": []})},
+                                     "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 20},
+                    })
                 stage_content = _Handler._stage_content(user)
                 content = stage_content or PROSE
                 if not stage_content and ("写正文" in user or "只写第" in user):
@@ -528,5 +535,5 @@ def test_version_is_v070():
     import ainovel
     import desktop
 
-    assert ainovel.__version__ == "0.7.4"
-    assert desktop.__version__ == "0.7.4"
+    assert ainovel.__version__ == "0.7.5"
+    assert desktop.__version__ == "0.7.5"

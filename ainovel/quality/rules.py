@@ -283,6 +283,60 @@ def check_foreshadows(
     return issues
 
 
+_ADDRESS_RE = re.compile(r"([\u4e00-\u9fa5]{1,2})(师傅|先生|女士|老板)")
+_ADDRESS_GENERIC = {"老师", "老", "小", "大", "工", "厨", "店", "东", "板"}
+
+
+def check_unknown_address(
+    text: str,
+    projection: Dict[str, Any],
+    *,
+    chapter: int = 0,
+) -> List[Issue]:
+    """v0.7.5：正文出现「X师傅/X先生/X女士/X老板」而 X 不在人物表姓氏里 → major。
+
+    正常称谓（如人物表里有陈鹤时写「陈师傅」）不误报；「老师傅」这类泛称跳过。
+    """
+    casts: List[str] = []
+    for char in (projection.get("characters") or {}).values():
+        name = str(char.get("name") or "").strip()
+        if name:
+            casts.append(name)
+        casts.extend(str(alias).strip() for alias in (char.get("aliases") or []) if str(alias).strip())
+    if not casts:
+        return []
+    surnames = {name[0] for name in casts if name}
+    issues: List[Issue] = []
+    seen: set = set()
+    for match in _ADDRESS_RE.finditer(text or ""):
+        who = match.group(1)
+        core = who.lstrip("老小大") or who
+        if who in _ADDRESS_GENERIC or core in _ADDRESS_GENERIC:
+            continue
+        known = any(name.startswith(core) or core.startswith(name) for name in casts)
+        if not known and core and core[0] in surnames and len(core) <= 2:
+            known = True
+        if known or (match.start(), who) in seen:
+            continue
+        seen.add((match.start(), who))
+        found = [name for name in casts if name.startswith(core) or core.startswith(name)]
+        message = (f"出现未给出的称谓「{who}」：人物表里没有姓「{core[0]}」的人"
+                   if not found else f"称谓「{who}」与人物的姓名/身份不一致")
+        issues.append(
+            _issue(
+                "rule.unknown_address_term",
+                message,
+                text=text,
+                position=match.start(),
+                evidence=match.group(0),
+                severity="major",
+                suggestion="改用人物表里的姓名与身份称谓，不要新造称呼",
+                chapter=chapter,
+            )
+        )
+    return issues
+
+
 def check_rules(
     *,
     text: str,
@@ -297,4 +351,5 @@ def check_rules(
     issues.extend(check_location_teleport(text, plan, prev_plan, chapter=chapter))
     issues.extend(check_time_regression(plan, prev_plan, text, chapter=chapter))
     issues.extend(check_foreshadows(projection, chapter, text))
+    issues.extend(check_unknown_address(text, projection, chapter=chapter))
     return issues

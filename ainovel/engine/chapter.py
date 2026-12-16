@@ -37,7 +37,9 @@ from ..quality.loop import StyleLoop
 from ..quality.reviser import (
     apply_revisions,
     dedupe_paragraphs,
+    dedupe_with_report,
     issues_for_revision,
+    near_duplicate,
     quotes_balanced,
     revision_blocks,
 )
@@ -193,13 +195,17 @@ class ChapterRunner:
                                                max_rounds, degraded)
         # v0.7.2：修订后再净化与近似重复检查，命中就保留原文段落
         text, sanitized = self._sanitize_prose(text, degraded, chapter=chapter)
-        text, removed = dedupe_paragraphs(text, external=self._recent_paragraphs(chapter))
-        if removed:
-            degraded.append(f"post_revise_duplicate_removed:{removed}")
+        text, dedupe_rows, capped = dedupe_with_report(
+            text, external=self._recent_paragraphs(chapter))
+        if dedupe_rows:
+            self._write_dedupe(chapter, dedupe_rows, capped, stage="revise")
+            degraded.append(f"post_revise_duplicate_removed:{len(dedupe_rows)}")
+        if capped:
+            degraded.append("dedupe_capped：删除超过全章段落 20%，只删相似度最高的一段")
         if count_cjk_words(text) < 120 and count_cjk_words(pre_revise_text) >= 120:
             text = pre_revise_text
             degraded.append("post_revise_cleaned_all_kept_original")
-        if sanitized or removed:
+        if sanitized or dedupe_rows:
             reviewer_issues = [i for i in report.issues if i.kind == "reviewer"]
             report = self._detect(chapter, text, plan_row, prev_plan, degraded, with_llm=False)
             report.issues.extend(reviewer_issues)
@@ -225,9 +231,18 @@ class ChapterRunner:
 
         style_pending = [i for i in report.issues
                          if (i.kind in ("style", "detect")
-                             or (i.kind == "reviewer" and i.severity in ("blocker", "major")))
+                             or (i.kind == "reviewer" and i.severity in ("blocker", "major"))
+                             or i.code == "rule.unknown_address_term")
                          and i.severity in ("blocker", "major")]
-        review_codes = sorted({i.code for i in style_pending})
+        # v0.7.5：字数不足与去重封顶不再当正常提交
+        words_final = count_cjk_words(text)
+        extra_codes: set = set()
+        if words_final < int(word_target * 0.85):
+            degraded.append(f"too_short：{words_final} 字 < 目标 {word_target} 的 85%")
+            extra_codes.add("too_short")
+        if any(str(item).startswith("dedupe_capped") for item in degraded):
+            extra_codes.add("dedupe_capped")
+        review_codes = sorted({i.code for i in style_pending} | extra_codes)
         state["needs_review"] = bool(review_codes)
         state["review_codes"] = review_codes
         result = self._commit(chapter, text, report, plan_row, draft_hash, state, started, calls_before,
@@ -417,9 +432,13 @@ class ChapterRunner:
             text = self._single_draft(chapter, plan_obj, context_text, word_target)
 
         raw_text = text
-        text, removed = dedupe_paragraphs(text, external=self._recent_paragraphs(chapter))
-        if removed:
-            degraded.append(f"duplicate_paragraphs_removed:{removed}")
+        text, dedupe_rows, capped = dedupe_with_report(
+            text, external=self._recent_paragraphs(chapter))
+        if dedupe_rows:
+            self._write_dedupe(chapter, dedupe_rows, capped, stage="draft")
+            degraded.append(f"duplicate_paragraphs_removed:{len(dedupe_rows)}")
+        if capped:
+            degraded.append("dedupe_capped：删除超过全章段落 20%，只删相似度最高的一段")
         text, sanitized = self._sanitize_prose(text, degraded, chapter=chapter)
         if sanitized:
             text, removed = dedupe_paragraphs(text)
@@ -433,6 +452,11 @@ class ChapterRunner:
             # 去重/净化把正文删空时回退原文，避免整章空稿
             text = raw_text
             degraded.append("dedupe_all_removed_kept_original")
+        # v0.7.5：低于目标 85% 时先补写缺失节拍（最多 3 拍）
+        plan_row = self.store.chapter_plan(chapter)
+        if count_cjk_words(text) < int(word_target * 0.85):
+            text = self._fill_shortfall(chapter, text, context_text, plan_row,
+                                        word_target, degraded)
         words = count_cjk_words(text)
         if words < word_target * 0.5:
             degraded.append(f"draft_short：{words} 字 < 目标 {word_target} 的 50%")
@@ -601,6 +625,60 @@ class ChapterRunner:
             "turn": plan_row.get("turn") or "线索指向新的疑点",
         }
 
+    def _write_dedupe(self, chapter: int, rows: List[Dict[str, Any]], capped: bool,
+                      *, stage: str) -> None:
+        """v0.7.5：删除段落写入 drafts/NNNN.dedupe.json（段号、相似度、原因）。"""
+        atomic_write_json(self.store.paths.p("drafts", f"{chapter:04d}.dedupe.json"), {
+            "chapter": chapter,
+            "stage": stage,
+            "capped": bool(capped),
+            "removed": len(rows),
+            "rows": rows,
+            "at": now_iso(),
+        })
+
+    def _fill_shortfall(self, chapter: int, text: str, context_text: str,
+                        plan_row: Dict[str, Any], word_target: int,
+                        degraded: List[str]) -> str:
+        """v0.7.5：终稿不足目标 85% 时补写缺失节拍，最多 3 拍；不足就如实记录。"""
+        target = int(word_target * 0.85)
+        fills = 0
+        for index in range(3):
+            if count_cjk_words(text) >= target:
+                break
+            beat = self._fill_beat(plan_row, index + 1)
+            tail = text[-200:]
+            try:
+                user = templates.segment_prompt(context_text[-1500:], chapter, index + 1, 3,
+                                                beat, tail, 600)
+                response = self._call(
+                    "writer", f"segment_fill_{index + 1}", templates.SYSTEM_WRITER, user,
+                    chapter=chapter,
+                    meta={"chapter": chapter, "plan": {"beats": [beat]},
+                          "chapter_plan": plan_row, "word_target": 600,
+                          "segment": {"index": index + 1, "total": 3, "fill": True}},
+                )
+            except PolicyBlockedError:
+                raise
+            except LLMError as error:
+                degraded.append(f"shortfall_fill_failed:{error.kind}")
+                break
+            piece = strip_markdown_headings(response.text).strip()
+            piece, _changed = self._sanitize_prose(piece, degraded, chapter=chapter)
+            if count_cjk_words(piece) < 80:
+                degraded.append(f"shortfall_fill_empty:{index + 1}")
+                break
+            # 补出来的节拍不能是已有段落的复读，否则等于把整章写两遍
+            if any(near_duplicate(paragraph, existing) for existing in text.split("\n\n")
+                   for paragraph in piece.split("\n\n") if paragraph.strip()):
+                degraded.append(f"shortfall_fill_duplicate:{index + 1}")
+                break
+            text = text.rstrip() + "\n\n" + piece
+            fills += 1
+        if fills:
+            degraded.append(f"shortfall_fill:{fills}")
+        return text
+
     def _tokens_since(self, start: int) -> int:
         rows = self.router.calls[start:]
         return sum(int(row.get("prompt_tokens") or 0) + int(row.get("completion_tokens") or 0)
@@ -609,6 +687,26 @@ class ChapterRunner:
     # ------------------------------------------------------------------ 正文净化与近似重复
     PLACEHOLDER_NAMES = {"主角", "对手", "配角", "路人", "角色A", "角色B"}
     _ID_IN_TEXT = re.compile(r"C-\d{3}")
+    # v0.7.5：提示词尾巴/脚手架行（模型把「现在开始写：」也抄进正文）
+    _SCAFFOLD_LINE_RE = re.compile(
+        r"^(?:#+\s*)?(?:【?正文】?|正文如下|以下是(?:本章|第[\d一二三四五六七八九十百]+章)?(?:正文)?|"
+        r"现在开始写(?:正文|下一章)?|（本章完）|\(本章完\)|本章完|全文完|【本章完】)[：:。]?$"
+    )
+
+    def _strip_scaffold(self, text: str, degraded: List[str]) -> str:
+        """删掉整行就是写作指令/meta 的行，只做整行精确匹配，不动正常叙述。"""
+        lines = (text or "").splitlines()
+        kept: List[str] = []
+        removed = 0
+        for line in lines:
+            if self._SCAFFOLD_LINE_RE.match(line.strip()):
+                removed += 1
+                continue
+            kept.append(line)
+        if not removed:
+            return text
+        degraded.append(f"prose_scaffold_removed:{removed}")
+        return "\n".join(kept).strip()
 
     def _cast_index(self) -> Tuple[Dict[str, str], List[str]]:
         """id/姓名/别名 → 真名；返回 (映射, 真名列表)。"""
@@ -648,10 +746,12 @@ class ChapterRunner:
 
     def _sanitize_prose(self, text: str, degraded: List[str], *, chapter: int = 0
                         ) -> Tuple[str, bool]:
-        """写作后处理：占位名→真名、C-xxx→人名（映射不到删句）、丢弃截断残句。"""
+        """写作后处理：脚手架行剔除、占位名→真名、C-xxx→人名（映射不到删句）、丢弃截断残句。"""
+        original_text = text
+        text = self._strip_scaffold(text, degraded)
         mapping, names = self._cast_index()
         real = [name for name in names if name not in self.PLACEHOLDER_NAMES]
-        changed = False
+        changed = text != original_text
         if real:
             lead = real[0]
             rival = real[1] if len(real) > 1 else ""
@@ -753,20 +853,32 @@ class ChapterRunner:
         report = AuditReport(chapter=chapter, issues=issues, checked_at=now_iso(), degraded=list(degraded))
         return report
 
+    @staticmethod
+    def _style_sample(text: str, limit: int = 1200) -> str:
+        """文风送检文本采样：最多 1200 字（首尾各 600），规则检测仍跑全文。"""
+        body = text or ""
+        if len(body) <= limit:
+            return body
+        head = limit // 2
+        return body[:head] + "\n……\n" + body[-head:]
+
     def _llm_audit(self, chapter: int, text: str, facts: str, degraded: List[str],
                    *, role: str, task: str) -> List[Issue]:
         if role == "reviewer":
             user = templates.audit_prompt(chapter, text, facts)
             system = templates.SYSTEM_REVIEWER
         else:
-            user = templates.style_prompt(chapter, text, self._style_brief())
+            # v0.7.5：只送采样文本，避免小模型被长文拖到超时
+            user = templates.style_prompt(chapter, self._style_sample(text), self._style_brief())
             system = templates.SYSTEM_REVIEWER
         try:
             if role == "style_detector":
-                # 文风检测只做提示：限制输出长度并加 60s 超时，超时降级为规则检测
+                # 文风检测只做提示：超时与输出长度可配，超时降级为规则检测
+                timeout = float(self.settings.get("style_detect_timeout") or 180.0)
+                max_tokens = int(self.settings.get("style_detect_max_tokens") or 600)
                 response = self._call(role, task, system, user, chapter=chapter, expect_json=True,
                                       meta={"chapter": chapter, "issues": []},
-                                      max_output=1200, temperature=0.2, timeout=60.0,
+                                      max_output=max_tokens, temperature=0.2, timeout=timeout,
                                       no_retry=True)
             else:
                 response = self._call(role, task, system, user, chapter=chapter, expect_json=True,
@@ -774,13 +886,18 @@ class ChapterRunner:
         except PolicyBlockedError:
             raise
         except LLMError as error:
-            if role == "style_detector" and error.kind in ("timeout", "network"):
+            if role == "style_detector":
                 degraded.append(f"style_detect_timeout：已降级为规则检测（{error.kind}）")
+                degraded.append("style_detect_unavailable")
                 return []
             degraded.append(f"{task}_degraded:{error.kind}")
             return []
         data = first_json_object(response.text)
         if not data or not isinstance(data.get("issues"), list):
+            if role == "style_detector":
+                degraded.append("style_detect_invalid_json")
+                degraded.append("style_detect_unavailable")
+                return []
             degraded.append(f"{task}_invalid_json")
             return []
         paragraph_count = len(style_checks.split_paragraphs(text))

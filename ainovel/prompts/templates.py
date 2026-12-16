@@ -56,8 +56,7 @@ def draft_prompt(context_text: str, chapter: int, word_target: int) -> str:
         f"1. 只写第 {chapter} 章正文，约 {word_target} 字，不分节、不加小标题、不用 Markdown。\n"
         "2. 严格服从【P0·style】与【P0·task】；P1 的硬事实不可违背。\n"
         "3. 场景要有具体动作、器物、声音与空间关系；情绪只写身体反应和台词。\n"
-        "4. 章末停在具体动作或一句台词上。\n"
-        "现在开始写正文："
+        "4. 章末停在具体动作或一句台词上。"
     )
 
 
@@ -74,8 +73,7 @@ def segment_prompt(context_text: str, chapter: int, index: int, total: int,
         f"【上一段结尾】{previous_tail or '（本章开头，直接进入场景）'}\n"
         "1. 只写本节拍，不加标题、不分节、不总结全章、不提前收束。\n"
         "2. 与上一段自然衔接；写具体动作、器物、声音与空间关系，情绪只写身体反应和台词。\n"
-        "3. 结尾停在一个动作或一句台词上，给下一拍留入口。\n"
-        "现在开始写："
+        "3. 结尾停在一个动作或一句台词上，给下一拍留入口。"
     )
 
 

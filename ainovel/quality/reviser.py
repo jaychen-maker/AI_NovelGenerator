@@ -81,24 +81,73 @@ def near_duplicate(left: str, right: str, *, threshold: float = 0.8, min_lcs: in
     return bool(union) and len(left_grams & right_grams) / len(union) >= threshold
 
 
+def _similarity(left: str, right: str) -> float:
+    """段落相似度（0–1）：完全相同为 1，否则取 3-gram Jaccard。"""
+    if _norm(left) == _norm(right):
+        return 1.0
+    left_grams, right_grams = _ngrams(left), _ngrams(right)
+    union = left_grams | right_grams
+    if not union:
+        return 0.0
+    return round(len(left_grams & right_grams) / len(union), 4)
+
+
+def dedupe_with_report(text: str, *, threshold: float = 0.8, min_lcs: int = 40,
+                       external: Optional[List[str]] = None,
+                       max_ratio: float = 0.2) -> Tuple[str, List[Dict[str, Any]], bool]:
+    """v0.7.5：去重并留痕；删除比例超过 max_ratio 时只删相似度最高的一段。
+
+    返回 (新文本, 删除明细, 是否触发上限)。明细含段号、相似度、原因，供定向复核。
+    """
+    paragraphs = [para for _start, _end, para in split_paragraphs(text)]
+    if not paragraphs:
+        return text, [], False
+    pool = list(external or [])
+    kept: List[str] = []
+    removals: List[Dict[str, Any]] = []
+    for index, para in enumerate(paragraphs):
+        matched: Optional[Tuple[str, str]] = None
+        for other in pool:
+            if near_duplicate(para, other, threshold=threshold, min_lcs=min_lcs):
+                matched = (other, "external")
+                break
+        if matched is None:
+            for other in kept:
+                if near_duplicate(para, other, threshold=threshold, min_lcs=min_lcs):
+                    matched = (other, "duplicate")
+                    break
+        if matched is not None:
+            removals.append({
+                "index": index,
+                "similarity": _similarity(para, matched[0]),
+                "reason": matched[1],
+                "text": para[:60],
+            })
+            continue
+        kept.append(para)
+    if not removals:
+        return text, [], False
+    total = len(paragraphs)
+    # 上限至少 2 段：短章（3–5 段）里偶尔两段重复不该被当成「删空风险」
+    limit = max(2, int(total * max_ratio))
+    capped = False
+    dropped = {row["index"] for row in removals}
+    if len(removals) > limit:
+        # 不许把一章删空：只保留相似度最高的一段删除，其余原样留下
+        capped = True
+        best = max(removals, key=lambda row: row["similarity"])
+        dropped = {best["index"]}
+        removals = [{**best, "reason": f"{best['reason']}:capped"}]
+    new_text = "\n\n".join(para for index, para in enumerate(paragraphs) if index not in dropped)
+    return new_text, removals, capped
+
+
 def dedupe_paragraphs(text: str, *, threshold: float = 0.8, min_lcs: int = 40,
                       external: Optional[List[str]] = None) -> Tuple[str, int]:
     """去掉完全重复与近似重复段落（保留首次出现），返回 (新文本, 删除段数)。"""
-    paragraphs = [para for _start, _end, para in split_paragraphs(text)]
-    if not paragraphs:
-        return text, 0
-    kept: List[str] = []
-    removed = 0
-    pool = list(external or [])
-    for para in paragraphs:
-        if any(near_duplicate(para, other, threshold=threshold, min_lcs=min_lcs)
-               for other in list(pool) + kept):
-            removed += 1
-            continue
-        kept.append(para)
-    if not removed:
-        return text, 0
-    return "\n\n".join(kept), removed
+    new_text, removals, _capped = dedupe_with_report(
+        text, threshold=threshold, min_lcs=min_lcs, external=external, max_ratio=1.0)
+    return new_text, len(removals)
 
 
 def revision_blocks(

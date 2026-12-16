@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional
 
 from ..domain import ContextPack, ContextSection
@@ -151,6 +152,20 @@ def _task_text(plan: Dict[str, Any], chapter: int, *, guidance: str = "",
     return "\n".join(lines)
 
 
+def _identity_of(char: Dict[str, Any]) -> str:
+    """人物身份短句：优先描述首句（职业/身份），其次中文 role，最后地点。"""
+    role = str(char.get("role") or "").strip()
+    description = str(char.get("description") or "").strip()
+    head = re.split(r"[，。；、,;]", description)[0].strip() if description else ""
+    identity = head if head and len(head) <= 18 else ""
+    if not identity and role and re.search(r"[\u4e00-\u9fa5]", role):
+        identity = role
+    location = str(char.get("location") or "").strip()
+    if identity and location:
+        return f"{identity}（{location}）"
+    return identity or location or "身份未给出"
+
+
 def _hard_facts_text(
     plan: Dict[str, Any],
     projection: Dict[str, Any],
@@ -162,6 +177,12 @@ def _hard_facts_text(
     if cast:
         blocks.append("【出场人物当前状态（截至上一章）】")
         blocks.extend(_fmt_character(char, relations) for char in cast)
+        # v0.7.5：身份硬事实，防止小模型给人物换职业/发明未给出的称谓
+        blocks.append("【身份硬事实（不可更改）】")
+        blocks.extend(f"- {char.get('name') or char.get('id')} = {_identity_of(char)}"
+                      for char in cast)
+        blocks.append("不得改变任何人物的身份或职业；不得使用本块未给出的称谓"
+                      "（如「X师傅」「X先生」「X女士」「X老板」）。")
 
     location = plan.get("location")
     geography = (projection.get("world") or {}).get("geography") or []
