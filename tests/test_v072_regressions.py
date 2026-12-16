@@ -355,5 +355,5 @@ def test_placeholder_cast_refuses_real_writer(project_dir):
 def test_version_is_072():
     from desktop import __version__ as desktop_version
 
-    assert __version__ == "0.7.7"
-    assert desktop_version == "0.7.7"
+    assert __version__ == "0.7.8"
+    assert desktop_version == "0.7.8"

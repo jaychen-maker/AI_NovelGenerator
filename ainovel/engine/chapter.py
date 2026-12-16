@@ -41,6 +41,7 @@ from ..quality.reviser import (
     duplicate_groups,
     duplicate_ratio,
     issues_for_revision,
+    max_similarity,
     near_duplicate,
     quotes_balanced,
     revision_blocks,
@@ -649,15 +650,15 @@ class ChapterRunner:
                                forbidden: List[str], beat: Dict[str, Any], context_text: str,
                                tail: str, segment_words: int, index: int, total_beats: int,
                                degraded: List[str]) -> str:
-        """v0.7.7：本拍与本章已写内容比对，重复率高先带禁用句重写一次，再不行删重复句。"""
+        """v0.7.8：整拍重复率 >0.35 或存在相似度 ≥0.9 的近似段才重写；再不行删重复句。"""
         if not existing.strip():
             return piece
         ratio = duplicate_ratio(piece, existing)
-        repeated = ratio > 0.35 or any(
-            near_duplicate(para, other)
-            for para in piece.split("\n\n") if para.strip()
-            for other in existing.split("\n\n") if other.strip())
-        if not repeated:
+        top = max_similarity(piece, existing)
+        if not (ratio > 0.35 or top >= 0.9):
+            if top >= 0.2:
+                # 轻度相似（如 0.22）只记录，不额外花一次重写调用
+                degraded.append(f"beat_similarity:{index}:{top:.2f}")
             return piece
         degraded.append(f"beat_duplicate:{index}:{ratio:.2f}")
         banned = (list(forbidden) + style_checks.repeated_fragments(piece, limit=4))[:8]
@@ -680,9 +681,7 @@ class ChapterRunner:
             degraded.append(f"beat_duplicate_rewrite_failed:{error.kind}")
         if candidate and count_cjk_words(candidate) >= 120 \
                 and duplicate_ratio(candidate, existing) <= 0.35 \
-                and not any(near_duplicate(para, other)
-                            for para in candidate.split("\n\n") if para.strip()
-                            for other in existing.split("\n\n") if other.strip()):
+                and max_similarity(candidate, existing) < 0.9:
             degraded.append(f"beat_duplicate_rewritten:{index}")
             return candidate
         kept: List[str] = []
@@ -690,8 +689,7 @@ class ChapterRunner:
         for para in piece.split("\n\n"):
             if not para.strip():
                 continue
-            if any(near_duplicate(para, other)
-                   for other in existing.split("\n\n") if other.strip()):
+            if max_similarity(para, existing) >= 0.9:
                 removed += 1
                 continue
             kept.append(para)
@@ -720,13 +718,13 @@ class ChapterRunner:
         return merged
 
     def _merge_duplicates(self, chapter: int, text: str, external: List[str],
-                          degraded: List[str]) -> str:
-        """v0.7.7：把重复段做一次合并改写，保留独有细节；失败返回原文。"""
+                          degraded: List[str]) -> Tuple[str, List[Dict[str, Any]]]:
+        """v0.7.8：把重复段做一次合并改写，保留独有细节；返回 (新文本, 合并明细)。"""
         groups = duplicate_groups(text, external=external)[:2]
         if not groups:
-            return text
+            return text, []
         paragraphs = [para for para in text.split("\n\n") if para.strip()]
-        replaced = 0
+        merged_rows: List[Dict[str, Any]] = []
         for group in groups:
             keep, dup = group.get("keep"), group.get("index")
             if not isinstance(keep, int) or not isinstance(dup, int):
@@ -736,43 +734,67 @@ class ChapterRunner:
             merged = self._merge_two(chapter, paragraphs[keep], paragraphs[dup], degraded)
             if not merged:
                 continue
+            merged_rows.append({
+                "index": dup,
+                "keep": keep,
+                "words": count_cjk_words(paragraphs[dup]),
+                "similarity": group.get("similarity"),
+                "reason": "duplicate",
+                "action": "merge",
+                "text": paragraphs[dup][:60],
+            })
             paragraphs[keep] = merged
             paragraphs[dup] = ""
-            replaced += 1
-        if not replaced:
+        if not merged_rows:
             degraded.append("dedupe_merge_failed")
-            return text
-        degraded.append(f"dedupe_merged:{replaced}")
-        return "\n\n".join(para for para in paragraphs if para.strip())
+            return text, []
+        degraded.append(f"dedupe_merged:{len(merged_rows)}")
+        return "\n\n".join(para for para in paragraphs if para.strip()), merged_rows
 
     def _settle_duplicates(self, chapter: int, text: str, *, stage: str,
                            degraded: List[str]) -> Tuple[str, bool, bool]:
-        """v0.7.7：去重封顶时先合并改写，仍重复就删掉，绝不留重复段。
+        """v0.7.8：去重封顶时先合并改写，仍重复就删掉，绝不留重复段。
 
+        封顶路径下所有被删/被合并段落都写入 drafts/NNNN.dedupe.json
+        （段号、字数、相似度、原因、动作），不再只记 degraded 计数。
         返回 (新文本, 是否触发封顶, 是否有改动)。
         """
         external = self._recent_paragraphs(chapter)
+        total_words = count_cjk_words(text)
         new_text, rows, capped = dedupe_with_report(text, external=external)
+        report_rows: List[Dict[str, Any]] = list(rows)
         if rows:
-            self._write_dedupe(chapter, rows, capped, stage=stage)
             prefix = "post_revise_" if stage == "revise" else ""
             degraded.append(f"{prefix}duplicate_paragraphs_removed:{len(rows)}")
         if capped:
-            new_text = self._merge_duplicates(chapter, new_text, external, degraded)
+            new_text, merged_rows = self._merge_duplicates(chapter, new_text, external, degraded)
+            report_rows.extend(merged_rows)
             if duplicate_groups(new_text, external=external):
                 new_text, rows2, _ = dedupe_with_report(new_text, external=external, max_ratio=1.0)
+                report_rows.extend(rows2)
                 degraded.append(f"dedupe_duplicates_removed:{len(rows2)}")
             degraded.append("dedupe_capped：重复段已合并/删除，仍需人工复核")
+        if report_rows:
+            self._write_dedupe(chapter, report_rows, capped, stage=stage,
+                               total_words=total_words)
         return new_text, capped, bool(rows) or new_text != text
 
     def _write_dedupe(self, chapter: int, rows: List[Dict[str, Any]], capped: bool,
-                      *, stage: str) -> None:
-        """v0.7.5：删除段落写入 drafts/NNNN.dedupe.json（段号、相似度、原因）。"""
+                      *, stage: str, total_words: int = 0) -> None:
+        """v0.7.8：删除/合并明细写入 drafts/NNNN.dedupe.json（含字数口径）。"""
+        removed = [row for row in rows if row.get("action", "remove") == "remove"]
+        merged = [row for row in rows if row.get("action") == "merge"]
+        removed_words = sum(int(row.get("words") or 0) for row in removed)
         atomic_write_json(self.store.paths.p("drafts", f"{chapter:04d}.dedupe.json"), {
             "chapter": chapter,
             "stage": stage,
             "capped": bool(capped),
-            "removed": len(rows),
+            "limit_basis": "words",
+            "removed": len(removed),
+            "merged": len(merged),
+            "removed_words": removed_words,
+            "total_words": total_words,
+            "removed_ratio": round(removed_words / total_words, 4) if total_words else 0.0,
             "rows": rows,
             "at": now_iso(),
         })

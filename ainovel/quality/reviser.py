@@ -15,6 +15,7 @@ import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ..domain import Issue
+from ..util import count_cjk_words
 from .style import split_paragraphs
 
 _WS_RE = re.compile(r"\s+")
@@ -108,6 +109,17 @@ def duplicate_ratio(piece: str, existing: str, *, threshold: float = 0.8,
     return round(duplicated / total, 4)
 
 
+def max_similarity(piece: str, existing: str) -> float:
+    """v0.7.8：piece 与 existing 各段之间的最高相似度（0–1）。"""
+    piece_paragraphs = [para for _s, _e, para in split_paragraphs(piece or "")]
+    existing_paragraphs = [para for _s, _e, para in split_paragraphs(existing or "")]
+    best = 0.0
+    for para in piece_paragraphs:
+        for other in existing_paragraphs:
+            best = max(best, _similarity(para, other))
+    return round(best, 4)
+
+
 def duplicate_groups(text: str, *, threshold: float = 0.8, min_lcs: int = 40,
                      external: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """v0.7.7：列出重复段落组（保留段 + 重复段），供合并改写用。"""
@@ -138,9 +150,11 @@ def duplicate_groups(text: str, *, threshold: float = 0.8, min_lcs: int = 40,
 def dedupe_with_report(text: str, *, threshold: float = 0.8, min_lcs: int = 40,
                        external: Optional[List[str]] = None,
                        max_ratio: float = 0.2) -> Tuple[str, List[Dict[str, Any]], bool]:
-    """v0.7.5：去重并留痕；删除比例超过 max_ratio 时只删相似度最高的一段。
+    """v0.7.8：去重并留痕；删除字数占全章比例超过 max_ratio 时只删相似度最高的一段。
 
-    返回 (新文本, 删除明细, 是否触发上限)。明细含段号、相似度、原因，供定向复核。
+    上限按「被删段落字数 / 全章字数」计算（limit_basis=words），不再按段落数：
+    删一段却占全章 31% 时同样判 capped，交给调用方合并或人工复核。
+    返回 (新文本, 删除明细, 是否触发上限)。明细含段号、字数、相似度、原因、动作。
     """
     paragraphs = [para for _start, _end, para in split_paragraphs(text)]
     if not paragraphs:
@@ -162,22 +176,22 @@ def dedupe_with_report(text: str, *, threshold: float = 0.8, min_lcs: int = 40,
         if matched is not None:
             removals.append({
                 "index": index,
+                "words": count_cjk_words(para),
                 "similarity": _similarity(para, matched[0]),
                 "reason": matched[1],
+                "action": "remove",
                 "text": para[:60],
             })
             continue
         kept.append(para)
     if not removals:
         return text, [], False
-    total = len(paragraphs)
-    # 上限至少 2 段：短章（3–5 段）里偶尔两段重复不该被当成「删空风险」
-    limit = max(2, int(total * max_ratio))
-    capped = False
+    total_words = sum(count_cjk_words(para) for para in paragraphs) or 1
+    removed_ratio = round(sum(row["words"] for row in removals) / total_words, 4)
+    capped = removed_ratio > max_ratio
     dropped = {row["index"] for row in removals}
-    if len(removals) > limit:
-        # 不许把一章删空：只保留相似度最高的一段删除，其余原样留下
-        capped = True
+    if capped:
+        # 不许把一章删空：只保留相似度最高的一段删除，其余交给合并/人工复核
         best = max(removals, key=lambda row: row["similarity"])
         dropped = {best["index"]}
         removals = [{**best, "reason": f"{best['reason']}:capped"}]

@@ -2,9 +2,15 @@
 
 [中文文档](./README_zh-CN.md) | English
 
-> **Current version: v0.7.7.** The maintained app is the PySide6 desktop client +
+> **Current version: v0.7.8.** The maintained app is the PySide6 desktop client +
 > `ainovel` engine. See **[README_v0.6.md](./README_v0.6.md)** and
 > **[使用说明.md](./使用说明.md)** for the current install, features, and tests.
+> v0.7.8 tightens the dedupe cap: the 20% limit now uses removed words over chapter
+> words (deleting one 31%-of-chapter paragraph is still capped), every merged or
+> removed paragraph lands in `drafts/NNNN.dedupe.json` with action, paragraph,
+> words, similarity and reason (`limit_basis=words` plus the real ratio), and the
+> beat rewrite only fires at beat duplication >0.35 or a ≥0.9 similar paragraph —
+> light 0.22 overlap is recorded but never re-sampled.
 > v0.7.7 attacks repetition and short chapters at generation time: each beat gets
 > the chapter's most repeated sentences as a forbidden list, duplicate beats are
 > rewritten once and then trimmed, capped dedupe merges duplicates before deleting

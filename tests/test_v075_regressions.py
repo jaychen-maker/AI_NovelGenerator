@@ -326,9 +326,9 @@ def test_body_state_rejects_emotion_words():
     assert any(note.startswith("body_state_invalid") for note in notes)
 
 
-def test_version_is_0_7_7():
+def test_version_is_0_7_8():
     from desktop import __version__ as desktop_version
 
-    assert __version__ == "0.7.7"
-    assert desktop_version == "0.7.7"
+    assert __version__ == "0.7.8"
+    assert desktop_version == "0.7.8"
     assert os.path.basename(__file__).startswith("test_v075")
