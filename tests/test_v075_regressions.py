@@ -41,8 +41,20 @@ PROSE = (
     "他把折痕对着灯看。纸背透出一点墨。\n\n"
     "窗外的车声远了。他听见自己的呼吸。\n\n"
     "他把账册合上。手指在封口停了一下。\n\n"
-    "楼道里的灯灭了。他没有回头。"
+    "楼道里的灯灭了。他没有回头。\n\n"
+    "钥匙串在口袋里响了一声。他按住。\n\n"
+    "墙角堆着三只空木箱。箱盖上有灰。\n\n"
+    "他蹲下去看箱底的钉子。钉头是新的。\n\n"
+    "楼上有人挪动椅子。声音隔了两层楼板。\n\n"
+    "他把箱子推回原处。地面留下一道划痕。\n\n"
+    "划痕的方向朝着后门。后门虚掩着。\n\n"
+    "门缝里有风。风带着一点铁锈味。\n\n"
+    "他没有推门。他退回走廊中央。\n\n"
+    "值班室的灯还亮着。钟指到十一点。\n\n"
+    "他把今晚看到的写在纸上，折成两折。"
 )
+
+SHORT_PROSE = "\n\n".join(PROSE.split("\n\n")[:14])
 
 
 class _Scripted:
@@ -87,8 +99,10 @@ class _Scripted:
                            finish_reason="stop", model="scripted")
 
 
-def _run_chapter(store, provider, *, chapter: int = 1):
-    runner, _provider, _router = make_runner(store, provider=provider)
+def _run_chapter(store, provider, *, chapter: int = 1, min_words_ratio=None):
+    runner, _provider, _router = make_runner(
+        store, provider=provider,
+        **(dict(min_words_ratio=min_words_ratio) if min_words_ratio is not None else {}))
     return runner.run(chapter)
 
 
@@ -97,7 +111,7 @@ def _run_chapter(store, provider, *, chapter: int = 1):
 
 def test_scaffold_tail_removed_from_final_prose(store):
     provider = _Scripted(draft=PROSE + "\n\n现在开始写：")
-    result = _run_chapter(store, provider)
+    result = _run_chapter(store, provider, min_words_ratio=0)
 
     final = read_text(store.paths.final_md(1))
     assert "现在开始写" not in final
@@ -161,12 +175,12 @@ def test_unknown_address_term_flagged_and_targetable():
 # --------------------------------------------------------------------------- P0-3
 
 
-def test_style_sample_limits_to_1200_chars():
+def test_style_sample_limits_to_800_chars():
     body = "甲" * 800 + "乙" * 800
     sample = ChapterRunner._style_sample(body)
-    assert len(sample) <= 1205  # 首尾各 600 + 省略号分隔
-    assert sample.startswith("甲" * 600)
-    assert sample.endswith("乙" * 600)
+    assert len(sample) <= 805  # 首尾各 400 + 省略号分隔
+    assert sample.startswith("甲" * 400)
+    assert sample.endswith("乙" * 400)
     assert ChapterRunner._style_sample("短文") == "短文"
 
 
@@ -215,33 +229,42 @@ def test_repetition_report_locates_duplicates():
 
 def test_short_draft_fills_beats_before_commit(store):
     fill = "他回到桌前，把灯芯挑亮。\n\n账册的封皮有些发潮。他用手按了按。\n\n" * 3
-    provider = _Scripted(draft=PROSE, fill=fill)
+    provider = _Scripted(draft=SHORT_PROSE, fill=fill)
     result = _run_chapter(store, provider)
     assert any(str(item).startswith("shortfall_fill:") for item in result.degraded)
     draft = read_text(store.paths.draft_md(1))
     assert "把灯芯挑亮" in draft
 
 
-def test_too_short_commits_with_needs_review(store):
-    provider = _Scripted(draft=PROSE)  # 补拍内容与原文重复 → 不补，仍不足 85%
+def test_too_short_stays_in_drafts_with_needs_review(store):
+    # v0.7.7：补拍后仍不足 85% 不定稿，正文留在 drafts/
+    provider = _Scripted(draft=SHORT_PROSE)
     result = _run_chapter(store, provider)
-    assert result.committed is True
+    assert result.committed is False
+    assert result.status == "needs_review"
     assert result.needs_review is True
     assert "too_short" in result.review_codes
+    assert read_text(store.paths.draft_md(1)).strip()
+    assert not os.path.exists(store.paths.final_md(1))
 
 
-def test_dedupe_capped_keeps_one_and_writes_report(store):
+def test_dedupe_capped_merges_or_removes_duplicates(store):
     repeated = "楼道的灯灭了一盏，墙上的影子跟着短了半截。他站住。"
-    provider = _Scripted(draft="\n\n".join([repeated] * 10))
-    result = _run_chapter(store, provider)
+    runner, _p, _r = make_runner(store, min_words_ratio=0)
+    degraded: list = []
+    text = "\n\n".join([repeated] * 10)
 
+    new_text, capped, changed = runner._settle_duplicates(
+        1, text, stage="draft", degraded=degraded)
+
+    assert capped is True
+    assert changed is True
     payload = read_json(store.paths.p("drafts", "0001.dedupe.json"), {})
     assert payload.get("capped") is True
-    assert payload.get("removed") == 1
     assert payload["rows"][0]["similarity"] >= 0.9
-    assert "dedupe_capped" in result.review_codes
-    final = read_text(store.paths.final_md(1))
-    assert len([p for p in final.split("\n\n") if p.strip()]) >= 7
+    paragraphs = [p for p in new_text.split("\n\n") if p.strip()]
+    assert len(paragraphs) < 10  # 不许把重复段原样留下
+    assert any(str(item).startswith("dedupe_capped") for item in degraded)
 
 
 def test_dedupe_without_cap_removes_all_duplicates():
@@ -303,9 +326,9 @@ def test_body_state_rejects_emotion_words():
     assert any(note.startswith("body_state_invalid") for note in notes)
 
 
-def test_version_is_0_7_6():
+def test_version_is_0_7_7():
     from desktop import __version__ as desktop_version
 
-    assert __version__ == "0.7.6"
-    assert desktop_version == "0.7.6"
+    assert __version__ == "0.7.7"
+    assert desktop_version == "0.7.7"
     assert os.path.basename(__file__).startswith("test_v075")

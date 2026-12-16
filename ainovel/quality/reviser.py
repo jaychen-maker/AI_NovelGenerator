@@ -92,6 +92,49 @@ def _similarity(left: str, right: str) -> float:
     return round(len(left_grams & right_grams) / len(union), 4)
 
 
+def duplicate_ratio(piece: str, existing: str, *, threshold: float = 0.8,
+                    min_lcs: int = 40) -> float:
+    """v0.7.7：piece 中与 existing 重复的段落字数占比（0–1）。"""
+    piece_paragraphs = [para for _s, _e, para in split_paragraphs(piece or "")]
+    existing_paragraphs = [para for _s, _e, para in split_paragraphs(existing or "")]
+    total = sum(max(1, len(_norm(para))) for para in piece_paragraphs)
+    if not total or not existing_paragraphs:
+        return 0.0
+    duplicated = 0
+    for para in piece_paragraphs:
+        if any(near_duplicate(para, other, threshold=threshold, min_lcs=min_lcs)
+               for other in existing_paragraphs):
+            duplicated += max(1, len(_norm(para)))
+    return round(duplicated / total, 4)
+
+
+def duplicate_groups(text: str, *, threshold: float = 0.8, min_lcs: int = 40,
+                     external: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """v0.7.7：列出重复段落组（保留段 + 重复段），供合并改写用。"""
+    paragraphs = [para for _start, _end, para in split_paragraphs(text)]
+    if not paragraphs:
+        return []
+    pool = list(external or [])
+    rows: List[Dict[str, Any]] = []
+    for index, para in enumerate(paragraphs):
+        matched = None
+        for other_index in range(index):
+            if near_duplicate(para, paragraphs[other_index], threshold=threshold, min_lcs=min_lcs):
+                matched = other_index
+                break
+        if matched is None:
+            for other in pool:
+                if near_duplicate(para, other, threshold=threshold, min_lcs=min_lcs):
+                    matched = "external"
+                    break
+        if matched is not None:
+            rows.append({"index": index, "keep": matched,
+                         "similarity": _similarity(para, paragraphs[matched])
+                         if isinstance(matched, int) else 1.0,
+                         "text": para})
+    return rows
+
+
 def dedupe_with_report(text: str, *, threshold: float = 0.8, min_lcs: int = 40,
                        external: Optional[List[str]] = None,
                        max_ratio: float = 0.2) -> Tuple[str, List[Dict[str, Any]], bool]:

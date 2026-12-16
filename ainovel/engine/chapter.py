@@ -38,6 +38,8 @@ from ..quality.reviser import (
     apply_revisions,
     dedupe_paragraphs,
     dedupe_with_report,
+    duplicate_groups,
+    duplicate_ratio,
     issues_for_revision,
     near_duplicate,
     quotes_balanced,
@@ -198,17 +200,12 @@ class ChapterRunner:
                                                max_rounds, degraded)
         # v0.7.2：修订后再净化与近似重复检查，命中就保留原文段落
         text, sanitized = self._sanitize_prose(text, degraded, chapter=chapter)
-        text, dedupe_rows, capped = dedupe_with_report(
-            text, external=self._recent_paragraphs(chapter))
-        if dedupe_rows:
-            self._write_dedupe(chapter, dedupe_rows, capped, stage="revise")
-            degraded.append(f"post_revise_duplicate_removed:{len(dedupe_rows)}")
-        if capped:
-            degraded.append("dedupe_capped：删除超过全章段落 20%，只删相似度最高的一段")
+        text, capped, dedupe_changed = self._settle_duplicates(
+            chapter, text, stage="revise", degraded=degraded)
         if count_cjk_words(text) < 120 and count_cjk_words(pre_revise_text) >= 120:
             text = pre_revise_text
             degraded.append("post_revise_cleaned_all_kept_original")
-        if sanitized or dedupe_rows:
+        if sanitized or dedupe_changed:
             reviewer_issues = [i for i in report.issues if i.kind == "reviewer"]
             report = self._detect(chapter, text, plan_row, prev_plan, degraded, with_llm=False)
             report.issues.extend(reviewer_issues)
@@ -238,12 +235,26 @@ class ChapterRunner:
                              or (i.kind == "reviewer" and i.severity in ("blocker", "major"))
                              or i.code == "rule.unknown_address_term")
                          and i.severity in ("blocker", "major")]
-        # v0.7.5：字数不足与去重封顶不再当正常提交
+        # v0.7.7：补拍后仍不足 85% 不再定稿，正文留在 drafts/ 等人工处理
         words_final = count_cjk_words(text)
         extra_codes: set = set()
-        if words_final < int(word_target * 0.85):
-            degraded.append(f"too_short：{words_final} 字 < 目标 {word_target} 的 85%")
-            extra_codes.add("too_short")
+        raw_ratio = self.settings.get("min_words_ratio")
+        try:
+            min_ratio = float(raw_ratio) if raw_ratio is not None else 0.85
+        except (TypeError, ValueError):
+            min_ratio = 0.85
+        if words_final < int(word_target * min_ratio):
+            degraded.append(f"too_short：{words_final} 字 < 目标 {word_target} 的 85%，未定稿")
+            state["status"] = "needs_review"
+            state["needs_review"] = True
+            state["review_codes"] = ["too_short"] + (["dedupe_capped"] if capped else [])
+            self._save_state(chapter, state)
+            return self._result(
+                chapter, state, started, calls_before=calls_before, words=words_final,
+                issues=len(report.issues), revisions=revisions, degraded=degraded,
+                message=(f"正文 {words_final} 字，未达目标 {word_target} 的 85%："
+                         "最多补写 6 拍仍不足，正文留在 drafts/，请人工补写或降低目标"),
+            )
         if any(str(item).startswith("dedupe_capped") for item in degraded):
             extra_codes.add("dedupe_capped")
         review_codes = sorted({i.code for i in style_pending} | extra_codes)
@@ -436,13 +447,8 @@ class ChapterRunner:
             text = self._single_draft(chapter, plan_obj, context_text, word_target)
 
         raw_text = text
-        text, dedupe_rows, capped = dedupe_with_report(
-            text, external=self._recent_paragraphs(chapter))
-        if dedupe_rows:
-            self._write_dedupe(chapter, dedupe_rows, capped, stage="draft")
-            degraded.append(f"duplicate_paragraphs_removed:{len(dedupe_rows)}")
-        if capped:
-            degraded.append("dedupe_capped：删除超过全章段落 20%，只删相似度最高的一段")
+        text, capped, _dedupe_changed = self._settle_duplicates(
+            chapter, text, stage="draft", degraded=degraded)
         text, sanitized = self._sanitize_prose(text, degraded, chapter=chapter)
         if sanitized:
             text, removed = dedupe_paragraphs(text)
@@ -457,8 +463,9 @@ class ChapterRunner:
             text = raw_text
             degraded.append("dedupe_all_removed_kept_original")
         # v0.7.5：低于目标 85% 时先补写缺失节拍（最多 3 拍）
+        # v0.7.7：分段模式已在 _draft_by_segments 里补到 6 拍，不再额外补写
         plan_row = self.store.chapter_plan(chapter)
-        if count_cjk_words(text) < int(word_target * 0.85):
+        if not segments and count_cjk_words(text) < int(word_target * 0.85):
             text = self._fill_shortfall(chapter, text, context_text, plan_row,
                                         word_target, degraded)
         words = count_cjk_words(text)
@@ -502,6 +509,8 @@ class ChapterRunner:
     SEGMENT_MIN_WORDS = 600
     SEGMENT_MAX_WORDS = 900
     SEGMENT_LIMIT = 8
+    # v0.7.7：一章最多写 6 拍，补不齐就不再定稿
+    BEAT_LIMIT = 6
 
     def _segment_enabled(self) -> bool:
         """settings.segment_mode 或 writer binding 的 segment_mode 任一开启即生效。"""
@@ -523,10 +532,10 @@ class ChapterRunner:
         while len(beats) < 3:
             beats.append({"goal": f"推进第 {len(beats) + 1} 个节拍",
                           "action": "把上一拍的线索推向下一步", "turn": "局面再变一次"})
-        beats = beats[:5]
+        beats = beats[:6]
         segment_words = max(self.SEGMENT_MIN_WORDS,
                             min(self.SEGMENT_MAX_WORDS, int(word_target / max(1, len(beats)))))
-        min_words = int(word_target * 0.9)
+        min_words = int(word_target * 0.85)
         max_words = int(word_target * 2.5)
         context_text = self._strip_placeholders(pack.render())
         rows: List[Dict[str, Any]] = []
@@ -534,17 +543,20 @@ class ChapterRunner:
         total = 0
         tail = ""
         index = 0
-        while index < len(beats) and len(rows) < self.SEGMENT_LIMIT and total < max_words:
+        while index < len(beats) and len(rows) < self.BEAT_LIMIT and total < max_words:
             beat = beats[index]
             attempt = 0
             piece = ""
             call_start = len(self.router.calls)
             started = time.monotonic()
+            # v0.7.7：把本章已写内容里重复率最高的句子注入下一拍，作为禁用句
+            existing_text = "\n\n".join(texts)
+            forbidden = style_checks.repeated_fragments(existing_text, limit=8)
             while attempt < 2:
                 attempt += 1
                 try:
                     user = templates.segment_prompt(context_text, chapter, index + 1, len(beats),
-                                                    beat, tail, segment_words)
+                                                    beat, tail, segment_words, forbidden)
                     response = self._call(
                         "writer", f"segment_{index + 1}", templates.SYSTEM_WRITER, user,
                         chapter=chapter,
@@ -597,6 +609,10 @@ class ChapterRunner:
                 if not piece:
                     degraded.append("segment_first_empty")
                     return None
+            # v0.7.7：本拍写完先与本章已写内容比对，重复率过高就重写/删重复句
+            piece = self._guard_beat_duplicates(
+                chapter, piece, "\n\n".join(texts), forbidden, beat, context_text, tail,
+                segment_words, index + 1, len(beats), degraded)
             piece_words = count_cjk_words(piece)
             rows.append({
                 "index": index + 1,
@@ -610,14 +626,14 @@ class ChapterRunner:
             total += piece_words
             tail = piece[-200:]
             index += 1
-            if index >= len(beats) and total < min_words and len(rows) < self.SEGMENT_LIMIT:
+            if index >= len(beats) and total < min_words and len(rows) < self.BEAT_LIMIT:
                 beats.append(self._fill_beat(plan_row, index + 1))
                 degraded.append(f"segment_fill:{index + 1}")
             if total > max_words:
                 degraded.append(f"draft_over_limit：{total} 字 > 上限 {max_words}")
                 break
         if total < min_words:
-            degraded.append(f"draft_short：{total} 字 < 目标 {word_target} 的 90%")
+            degraded.append(f"draft_short：{total} 字 < 目标 {word_target} 的 85%")
         return "\n\n".join(texts), rows
 
     def _fill_beat(self, plan_row: Dict[str, Any], index: int) -> Dict[str, Any]:
@@ -628,6 +644,126 @@ class ChapterRunner:
             "action": f"{lead}顺着上一条线索继续查，代价更具体",
             "turn": plan_row.get("turn") or "线索指向新的疑点",
         }
+
+    def _guard_beat_duplicates(self, chapter: int, piece: str, existing: str,
+                               forbidden: List[str], beat: Dict[str, Any], context_text: str,
+                               tail: str, segment_words: int, index: int, total_beats: int,
+                               degraded: List[str]) -> str:
+        """v0.7.7：本拍与本章已写内容比对，重复率高先带禁用句重写一次，再不行删重复句。"""
+        if not existing.strip():
+            return piece
+        ratio = duplicate_ratio(piece, existing)
+        repeated = ratio > 0.35 or any(
+            near_duplicate(para, other)
+            for para in piece.split("\n\n") if para.strip()
+            for other in existing.split("\n\n") if other.strip())
+        if not repeated:
+            return piece
+        degraded.append(f"beat_duplicate:{index}:{ratio:.2f}")
+        banned = (list(forbidden) + style_checks.repeated_fragments(piece, limit=4))[:8]
+        candidate = ""
+        try:
+            user = templates.segment_prompt(context_text, chapter, index, total_beats, beat,
+                                            tail, segment_words, banned)
+            response = self._call(
+                "writer", f"segment_{index}_dedupe", templates.SYSTEM_WRITER, user,
+                chapter=chapter,
+                meta={"chapter": chapter, "plan": {"beats": [beat]},
+                      "chapter_plan": self.store.chapter_plan(chapter),
+                      "word_target": segment_words,
+                      "segment": {"index": index, "total": total_beats, "dedupe": True}},
+            )
+            candidate = strip_markdown_headings(response.text).strip()
+        except PolicyBlockedError:
+            raise
+        except LLMError as error:
+            degraded.append(f"beat_duplicate_rewrite_failed:{error.kind}")
+        if candidate and count_cjk_words(candidate) >= 120 \
+                and duplicate_ratio(candidate, existing) <= 0.35 \
+                and not any(near_duplicate(para, other)
+                            for para in candidate.split("\n\n") if para.strip()
+                            for other in existing.split("\n\n") if other.strip()):
+            degraded.append(f"beat_duplicate_rewritten:{index}")
+            return candidate
+        kept: List[str] = []
+        removed = 0
+        for para in piece.split("\n\n"):
+            if not para.strip():
+                continue
+            if any(near_duplicate(para, other)
+                   for other in existing.split("\n\n") if other.strip()):
+                removed += 1
+                continue
+            kept.append(para)
+        degraded.append(f"beat_duplicate_removed:{index}:{removed}")
+        return "\n\n".join(kept)
+
+    def _merge_two(self, chapter: int, first: str, second: str,
+                   degraded: List[str]) -> str:
+        try:
+            response = self._call(
+                "writer", "merge_duplicate", templates.SYSTEM_WRITER,
+                templates.merge_paragraphs_prompt(first, second), chapter=chapter,
+                meta={"chapter": chapter,
+                      "word_target": max(120, count_cjk_words(first + second))},
+            )
+        except PolicyBlockedError:
+            raise
+        except LLMError as error:
+            degraded.append(f"dedupe_merge_call_failed:{error.kind}")
+            return ""
+        merged = strip_markdown_headings(response.text).strip()
+        if count_cjk_words(merged) < 40 or not quotes_balanced(merged):
+            return ""
+        if near_duplicate(merged, first) or near_duplicate(merged, second):
+            return ""
+        return merged
+
+    def _merge_duplicates(self, chapter: int, text: str, external: List[str],
+                          degraded: List[str]) -> str:
+        """v0.7.7：把重复段做一次合并改写，保留独有细节；失败返回原文。"""
+        groups = duplicate_groups(text, external=external)[:2]
+        if not groups:
+            return text
+        paragraphs = [para for para in text.split("\n\n") if para.strip()]
+        replaced = 0
+        for group in groups:
+            keep, dup = group.get("keep"), group.get("index")
+            if not isinstance(keep, int) or not isinstance(dup, int):
+                continue
+            if keep >= len(paragraphs) or dup >= len(paragraphs):
+                continue
+            merged = self._merge_two(chapter, paragraphs[keep], paragraphs[dup], degraded)
+            if not merged:
+                continue
+            paragraphs[keep] = merged
+            paragraphs[dup] = ""
+            replaced += 1
+        if not replaced:
+            degraded.append("dedupe_merge_failed")
+            return text
+        degraded.append(f"dedupe_merged:{replaced}")
+        return "\n\n".join(para for para in paragraphs if para.strip())
+
+    def _settle_duplicates(self, chapter: int, text: str, *, stage: str,
+                           degraded: List[str]) -> Tuple[str, bool, bool]:
+        """v0.7.7：去重封顶时先合并改写，仍重复就删掉，绝不留重复段。
+
+        返回 (新文本, 是否触发封顶, 是否有改动)。
+        """
+        external = self._recent_paragraphs(chapter)
+        new_text, rows, capped = dedupe_with_report(text, external=external)
+        if rows:
+            self._write_dedupe(chapter, rows, capped, stage=stage)
+            prefix = "post_revise_" if stage == "revise" else ""
+            degraded.append(f"{prefix}duplicate_paragraphs_removed:{len(rows)}")
+        if capped:
+            new_text = self._merge_duplicates(chapter, new_text, external, degraded)
+            if duplicate_groups(new_text, external=external):
+                new_text, rows2, _ = dedupe_with_report(new_text, external=external, max_ratio=1.0)
+                degraded.append(f"dedupe_duplicates_removed:{len(rows2)}")
+            degraded.append("dedupe_capped：重复段已合并/删除，仍需人工复核")
+        return new_text, capped, bool(rows) or new_text != text
 
     def _write_dedupe(self, chapter: int, rows: List[Dict[str, Any]], capped: bool,
                       *, stage: str) -> None:
@@ -859,8 +995,8 @@ class ChapterRunner:
         return report
 
     @staticmethod
-    def _style_sample(text: str, limit: int = 1200) -> str:
-        """文风送检文本采样：最多 1200 字（首尾各 600），规则检测仍跑全文。"""
+    def _style_sample(text: str, limit: int = 800) -> str:
+        """文风送检文本采样：最多 800 字（首尾各 400），规则检测仍跑全文。"""
         body = text or ""
         if len(body) <= limit:
             return body
@@ -879,8 +1015,8 @@ class ChapterRunner:
         try:
             if role == "style_detector":
                 # 文风检测只做提示：超时与输出长度可配，超时降级为规则检测
-                timeout = float(self.settings.get("style_detect_timeout") or 180.0)
-                max_tokens = int(self.settings.get("style_detect_max_tokens") or 600)
+                timeout = float(self.settings.get("style_detect_timeout") or 300.0)
+                max_tokens = int(self.settings.get("style_detect_max_tokens") or 400)
                 response = self._call(role, task, system, user, chapter=chapter, expect_json=True,
                                       meta={"chapter": chapter, "issues": []},
                                       max_output=max_tokens, temperature=0.2, timeout=timeout,

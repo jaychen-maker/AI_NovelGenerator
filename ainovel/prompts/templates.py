@@ -61,19 +61,42 @@ def draft_prompt(context_text: str, chapter: int, word_target: int) -> str:
 
 
 def segment_prompt(context_text: str, chapter: int, index: int, total: int,
-                   beat: Dict[str, Any], previous_tail: str, word_target: int) -> str:
-    """分段写作（v0.7.1）：一次只写一个节拍，便于小模型稳定产出 600–900 字。"""
+                   beat: Dict[str, Any], previous_tail: str, word_target: int,
+                   forbidden: Optional[List[str]] = None) -> str:
+    """分段写作（v0.7.1）：一次只写一个节拍，便于小模型稳定产出 600–900 字。
+
+    v0.7.7：`forbidden` 是本章已写内容里重复率最高的句子/片段，明确禁止复用其句式。
+    """
     beat_text = "；".join(str(beat.get(key)) for key in ("goal", "action", "turn")
                           if beat.get(key)) or str(beat)
+    forbidden_text = ""
+    if forbidden:
+        lines = "\n".join(f"- {item}" for item in forbidden[:8])
+        forbidden_text = (
+            "【禁用句（本章已经写过，禁止复用其句式、比喻与措辞）】\n"
+            f"{lines}\n"
+        )
     return (
         f"{context_text}\n\n"
         f"写作要求：只写第 {chapter} 章的第 {index}/{total} 个节拍，"
         f"约 {word_target} 字（不要少于 600 字，不要超过 900 字）。\n"
         f"【本节拍】{beat_text}\n"
         f"【上一段结尾】{previous_tail or '（本章开头，直接进入场景）'}\n"
+        f"{forbidden_text}"
         "1. 只写本节拍，不加标题、不分节、不总结全章、不提前收束。\n"
         "2. 与上一段自然衔接；写具体动作、器物、声音与空间关系，情绪只写身体反应和台词。\n"
-        "3. 结尾停在一个动作或一句台词上，给下一拍留入口。"
+        "3. 不许使用上面禁用句的句式与比喻，也不许重复本章已写过的情节。\n"
+        "4. 结尾停在一个动作或一句台词上，给下一拍留入口。"
+    )
+
+
+def merge_paragraphs_prompt(first: str, second: str) -> str:
+    """v0.7.7：把两段重复段落合并成一段，保留各自独有细节。"""
+    return (
+        "下面两段内容高度重复。把它们合并成一段：保留各自独有的细节，"
+        "删掉重复的句式、相同比喻与同义改写，不要新增设定。\n"
+        f"【段落 A】\n{first}\n\n【段落 B】\n{second}\n\n"
+        "只输出合并后的段落正文，不要解释、不要标题。"
     )
 
 

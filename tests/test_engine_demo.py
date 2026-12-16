@@ -73,9 +73,13 @@ def test_cli_smoke(tmp_path):
     project = tmp_path / "cli-demo"
     env = dict(os.environ)
     env["PYTHONPATH"] = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base = [sys.executable, "-m", "ainovel.cli"]
+    # v0.7.7：字数不足不定稿，先把目标调低，保证 mock 短稿也能到达 85%
+    init = subprocess.run(base + ["init", "--project", str(project), "--words", "400"],
+                          capture_output=True, text=True, env=env, cwd=env["PYTHONPATH"], timeout=180)
+    assert init.returncode == 0, init.stderr[-2000:]
     result = subprocess.run(
-        [sys.executable, "-m", "ainovel.cli", "run", "--project", str(project),
-         "--chapters", "1-2", "--provider", "mock"],
+        base + ["run", "--project", str(project), "--chapters", "1-2", "--provider", "mock"],
         capture_output=True, text=True, env=env, cwd=env["PYTHONPATH"], timeout=180,
     )
     assert result.returncode == 0, result.stderr[-2000:]

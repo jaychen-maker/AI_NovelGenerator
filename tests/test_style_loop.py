@@ -104,7 +104,7 @@ def test_loop_stops_when_no_located_targets():
 
 def test_engine_records_style_rounds_in_json(store):
     provider = MockProvider("mock", draft_text=BAD_TEXT)
-    runner, _provider, _router = make_runner(store, provider=provider)
+    runner, _provider, _router = make_runner(store, provider=provider, min_words_ratio=0)
     result = runner.run(1)
     assert result.committed is True
     assert 0 <= result.revisions <= 2

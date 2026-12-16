@@ -64,7 +64,7 @@ def _new_project(tmp_path, name: str = "p", **kwargs) -> str:
 def test_style_pending_commits_with_needs_review(store):
     provider = MockProvider("mock", draft_text=DRAFT_3B,
                             overrides={"revise": json.dumps({"paragraphs": []})})
-    runner, _provider, _router = make_runner(store, provider=provider)
+    runner, _provider, _router = make_runner(store, provider=provider, min_words_ratio=0)
     result = runner.run(1)
 
     assert result.committed is True
@@ -174,7 +174,7 @@ def test_segment_mode_writes_by_beats_and_records_words(project_dir):
     store.save_outline(plans, meta={"volume": 1, "arc": 1,
                                     "generated_by": "test", "source": "test"})
 
-    runner, _provider, _router = make_runner(store)
+    runner, _provider, _router = make_runner(store, min_words_ratio=0)
     result = runner.run(1)
 
     assert result.committed is True
@@ -193,7 +193,7 @@ def test_segment_failure_retries_once(project_dir):
     store.save(project)
 
     provider = MockProvider("mock", failures={"segment_1": ["empty"]})
-    runner, _provider, _router = make_runner(store, provider=provider)
+    runner, _provider, _router = make_runner(store, provider=provider, min_words_ratio=0)
     result = runner.run(1)
 
     assert result.committed is True
@@ -264,7 +264,7 @@ def test_engine_revision_dedupes_and_keeps_quotes(project_dir):
     for chapter in (1, 2, 3):
         chapter_provider = MockProvider("mock", draft_text=chapter_draft(chapter),
                                         overrides={"revise": BAD_REVISE})
-        chapter_runner, _p, _r = make_runner(store, provider=chapter_provider)
+        chapter_runner, _p, _r = make_runner(store, provider=chapter_provider, min_words_ratio=0)
         results.append(chapter_runner.run(chapter))
 
     assert all(result.committed for result in results)
@@ -285,7 +285,7 @@ def test_engine_revision_dedupes_and_keeps_quotes(project_dir):
 def test_invalid_extract_json_falls_back_with_ledger_records(project_dir):
     store = ProjectStore(project_dir)
     provider = MockProvider("mock", overrides={"extract": "这不是 JSON"})
-    runner, _provider, _router = make_runner(store, provider=provider)
+    runner, _provider, _router = make_runner(store, provider=provider, min_words_ratio=0)
     result = runner.run(1)
 
     assert result.committed is True
@@ -311,7 +311,7 @@ def test_schema_invalid_extract_is_repaired_before_fallback(project_dir):
     }
     provider = MockProvider("mock", overrides={
         "extract": json.dumps(payload, ensure_ascii=False)})
-    runner, _provider, _router = make_runner(store, provider=provider)
+    runner, _provider, _router = make_runner(store, provider=provider, min_words_ratio=0)
     result = runner.run(1)
 
     assert result.committed is True
@@ -357,5 +357,5 @@ def _mock_router(provider: MockProvider):
 def test_version_is_071():
     from desktop import __version__ as desktop_version
 
-    assert __version__ == "0.7.6"
-    assert desktop_version == "0.7.6"
+    assert __version__ == "0.7.7"
+    assert desktop_version == "0.7.7"

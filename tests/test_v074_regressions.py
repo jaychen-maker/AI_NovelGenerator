@@ -173,8 +173,8 @@ def test_truncation_detection_covers_separators():
 # --------------------------------------------------------------------------- 版本
 
 
-def test_version_is_0_7_6():
+def test_version_is_0_7_7():
     from desktop import __version__ as desktop_version
 
-    assert __version__ == "0.7.6"
-    assert desktop_version == "0.7.6"
+    assert __version__ == "0.7.7"
+    assert desktop_version == "0.7.7"

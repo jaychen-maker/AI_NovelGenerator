@@ -174,7 +174,7 @@ def test_reviewer_major_commits_with_needs_review(store):
         "type": "motivation", "severity": "major", "paragraph": 0,
         "message": "人物动机突变", "evidence": "他忽然改口", "suggestion": "补一句原因",
     }])
-    runner, _p, _r = make_runner(store, provider=provider)
+    runner, _p, _r = make_runner(store, provider=provider, min_words_ratio=0)
     result = runner.run(1)
     assert result.committed is True
     assert result.needs_review is True
@@ -186,7 +186,7 @@ def test_unlocated_reviewer_issue_downgraded(store):
         "type": "logic", "severity": "major", "paragraph": 999,
         "message": "整体逻辑问题",
     }])
-    runner, _p, _r = make_runner(store, provider=provider)
+    runner, _p, _r = make_runner(store, provider=provider, min_words_ratio=0)
     result = runner.run(1)
     assert result.committed is True
     assert result.needs_review is False
@@ -209,7 +209,7 @@ def test_prose_sanitizes_ids_and_truncated_fragments(store):
         "他把灯往前挪了挪，"
     )
     provider = MockProvider("mock", draft_text=draft)
-    runner, _p, _r = make_runner(store, provider=provider)
+    runner, _p, _r = make_runner(store, provider=provider, min_words_ratio=0)
     result = runner.run(1)
 
     assert result.committed is True
@@ -233,7 +233,7 @@ def test_prompt_strips_placeholder_names(store):
          "description": "", "body_state": "", "psychology": "", "inventory": []},
     ]
     bible.save_bible_docs(store.root, docs)
-    runner, _p, _r = make_runner(store)
+    runner, _p, _r = make_runner(store, min_words_ratio=0)
     assert runner._strip_placeholders("主角走进大楼，对手在等他。") == "周牧走进大楼，陈叔在等他。"
 
 
@@ -254,7 +254,8 @@ def test_near_duplicate_thresholds():
 
 def test_cross_chapter_near_duplicate_removed(project_dir):
     store = ProjectStore(project_dir)
-    first, _p, _r = make_runner(store, provider=MockProvider("mock", draft_text=DRAFT_SAFE))
+    first, _p, _r = make_runner(store, provider=MockProvider("mock", draft_text=DRAFT_SAFE),
+                                min_words_ratio=0)
     assert first.run(1).committed
 
     repeated = DRAFT_SAFE.split("\n\n")[0]
@@ -267,7 +268,8 @@ def test_cross_chapter_near_duplicate_removed(project_dir):
         "他把信封接过来，纸角上有一个被水浸开的章。",
     ])
     second, _p, _r = make_runner(
-        store, provider=MockProvider("mock", draft_text=repeated + "\n\n" + extra))
+        store, provider=MockProvider("mock", draft_text=repeated + "\n\n" + extra),
+        min_words_ratio=0)
     result = second.run(2)
     assert result.committed is True
     text = open(os.path.join(project_dir, "chapters", "0002.md"), encoding="utf-8").read()
@@ -285,7 +287,7 @@ def test_segment_first_empty_falls_back_to_single_draft(project_dir):
     store.save(project)
 
     provider = MockProvider("mock", failures={"segment_1": ["empty", "empty", "empty"]})
-    runner, _p, _r = make_runner(store, provider=provider)
+    runner, _p, _r = make_runner(store, provider=provider, min_words_ratio=0)
     result = runner.run(1)
 
     assert result.committed is True
@@ -296,7 +298,7 @@ def test_segment_first_empty_falls_back_to_single_draft(project_dir):
 def test_style_detect_timeout_degrades_to_rules(project_dir):
     store = ProjectStore(project_dir)
     provider = MockProvider("mock", failures={"style_detect": ["timeout"]})
-    runner, _p, _r = make_runner(store, provider=provider)
+    runner, _p, _r = make_runner(store, provider=provider, min_words_ratio=0)
     result = runner.run(1)
 
     assert result.committed is True
@@ -317,7 +319,7 @@ def test_delta_applied_to_threads_and_characters(project_dir):
         "l0": {"summary": "周牧核对账册并发现少了一页。", "events": []},
     }
     provider = MockProvider("mock", overrides={"extract": json.dumps(payload, ensure_ascii=False)})
-    runner, _p, _r = make_runner(store, provider=provider)
+    runner, _p, _r = make_runner(store, provider=provider, min_words_ratio=0)
     result = runner.run(1)
     assert result.committed is True
 
@@ -353,5 +355,5 @@ def test_placeholder_cast_refuses_real_writer(project_dir):
 def test_version_is_072():
     from desktop import __version__ as desktop_version
 
-    assert __version__ == "0.7.6"
-    assert desktop_version == "0.7.6"
+    assert __version__ == "0.7.7"
+    assert desktop_version == "0.7.7"

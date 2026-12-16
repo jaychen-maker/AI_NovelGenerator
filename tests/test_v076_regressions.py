@@ -26,7 +26,17 @@ PROSE = (
     "他把折痕对着灯看。纸背透出一点墨。\n\n"
     "窗外的车声远了。他听见自己的呼吸。\n\n"
     "他把账册合上。手指在封口停了一下。\n\n"
-    "楼道里的灯灭了。他没有回头。"
+    "楼道里的灯灭了。他没有回头。\n\n"
+    "钥匙串在口袋里响了一声。他按住。\n\n"
+    "墙角堆着三只空木箱。箱盖上有灰。\n\n"
+    "他蹲下去看箱底的钉子。钉头是新的。\n\n"
+    "楼上有人挪动椅子。声音隔了两层楼板。\n\n"
+    "他把箱子推回原处。地面留下一道划痕。\n\n"
+    "划痕的方向朝着后门。后门虚掩着。\n\n"
+    "门缝里有风。风带着一点铁锈味。\n\n"
+    "他没有推门。他退回走廊中央。\n\n"
+    "值班室的灯还亮着。钟指到十一点。\n\n"
+    "他把今晚看到的写在纸上，折成两折。"
 )
 
 REVISED = "沈砚把门推开，把账册放在桌上。屋里很静。"
@@ -84,7 +94,7 @@ def _report(chapter: int, issues: list) -> AuditReport:
 def test_unknown_address_is_autorevised(store):
     provider = _Scripted(revise=json.dumps({"paragraphs": [{"index": 0, "text": REVISED}]},
                                            ensure_ascii=False))
-    runner, _p, _r = make_runner(store, provider=provider)
+    runner, _p, _r = make_runner(store, provider=provider, min_words_ratio=0)
     result = runner.run(1)
 
     assert result.committed is True
@@ -200,9 +210,9 @@ def test_single_repeats_caliber(project_dir):
     assert "第2段" in html
 
 
-def test_version_is_0_7_6():
+def test_version_is_0_7_7():
     from desktop import __version__ as desktop_version
 
-    assert __version__ == "0.7.6"
-    assert desktop_version == "0.7.6"
+    assert __version__ == "0.7.7"
+    assert desktop_version == "0.7.7"
     assert os.path.basename(__file__).startswith("test_v076")

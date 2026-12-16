@@ -305,6 +305,22 @@ def _split_body_state(value: Any) -> Tuple[str, str, List[str]]:
     return "，".join(body), "，".join(emotion), hits
 
 
+def _participants_from_text(blob: str, chars: Dict[str, str]) -> List[str]:
+    """v0.7.7：扫摘要/正文里出现的姓名与别名，返回对应人物 id（最多 4 个）。"""
+    if not blob:
+        return []
+    found: List[str] = []
+    for key, char_id in chars.items():
+        name = str(key)
+        if not re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", name):
+            continue
+        if name in blob and char_id not in found:
+            found.append(char_id)
+        if len(found) >= 4:
+            break
+    return found
+
+
 def _participants_fallback(plan_row: Optional[Dict[str, Any]], chars: Dict[str, str],
                            summary: str, text: str) -> List[str]:
     """participants 为空时回退：本章 cast → 事件摘要/正文里出现的人名。"""
@@ -363,6 +379,13 @@ def normalize_delta(data: Dict[str, Any], chapter: int, *, source: str = "llm",
             if fallback:
                 cleaned = fallback
                 notes.append("participants_fallback")
+        # v0.7.7：按 characters 的 name/aliases 扫摘要与本章正文，配角也入账
+        matched = _participants_from_text(
+            f"{event.get('summary') or ''} {text or ''}", chars)
+        added = [item for item in matched if item not in cleaned]
+        if added:
+            cleaned.extend(added)
+            notes.append("participants_name_match")
         event["participants"] = cleaned
 
     # v0.7.5：body_state 只许身体状态，情绪词移到 emotional_state 或丢弃

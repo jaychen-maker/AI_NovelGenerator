@@ -35,7 +35,7 @@ def store(project_dir):
 
 
 def make_runner(store, *, provider=None, failures=None, roles=None, events=None,
-                policy_lock=None, draft_text=None):
+                policy_lock=None, draft_text=None, min_words_ratio=None):
     provider = provider or MockProvider("mock", failures=failures, draft_text=draft_text)
     journal = Journal(store)
     router = RoleRouter(
@@ -46,6 +46,9 @@ def make_runner(store, *, provider=None, failures=None, roles=None, events=None,
         on_event=(events.append if events is not None else None),
     )
     runner = ChapterRunner(store, router, journal, policy_lock=router.policy_lock)
+    if min_words_ratio is not None:
+        # 只给「不测字数下限」的用例放开，引擎默认仍要求 85%
+        runner.settings = {**runner.settings, "min_words_ratio": min_words_ratio}
     return runner, provider, router
 
 

@@ -49,9 +49,11 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "table_chunk_size": 3,
     "retrieval": DEFAULT_RETRIEVAL,
     "style_max_ai_score": 35,
-    # v0.7.5：文风检测超时与输出上限可配，避免小模型把整章卡死
-    "style_detect_timeout": 180,
-    "style_detect_max_tokens": 600,
+    # v0.7.7：文风检测放宽到 300s、送检 800 字、输出 400 tokens
+    "style_detect_timeout": 300,
+    "style_detect_max_tokens": 400,
+    # v0.7.7：低于目标这个比例就不定稿（正文留在 drafts/）
+    "min_words_ratio": 0.85,
 }
 
 

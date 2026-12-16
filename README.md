@@ -2,9 +2,15 @@
 
 [中文文档](./README_zh-CN.md) | English
 
-> **Current version: v0.7.6.** The maintained app is the PySide6 desktop client +
+> **Current version: v0.7.7.** The maintained app is the PySide6 desktop client +
 > `ainovel` engine. See **[README_v0.6.md](./README_v0.6.md)** and
 > **[使用说明.md](./使用说明.md)** for the current install, features, and tests.
+> v0.7.7 attacks repetition and short chapters at generation time: each beat gets
+> the chapter's most repeated sentences as a forbidden list, duplicate beats are
+> rewritten once and then trimmed, capped dedupe merges duplicates before deleting
+> them, chapters below 85% of target never reach `chapters/` (draft stays in
+> `drafts/` with `too_short`), metaphor density is a located major issue, and
+> participants pick up supporting characters found in the chapter text.
 > v0.7.6 lets located non-blocking rule issues (e.g. `rule.unknown_address_term`)
 > enter the targeted revision loop, while hard rules (dead character, item
 > unavailable, location teleport, time regression) still pause commit. The rule-set

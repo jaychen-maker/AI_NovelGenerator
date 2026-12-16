@@ -198,16 +198,17 @@ def check_style(text: str, profile: Dict[str, Any]) -> List[Issue]:
             if count:
                 counts.append((count, idx, start, end, para))
         counts.sort(reverse=True)
-        for count, idx, start, end, para in counts[:2]:
+        # v0.7.7：只改比喻最密的一段，且从 minor 升为 major，进定向修订
+        for count, idx, start, end, para in counts[:1]:
             issues.append(
                 _issue(
                     "style.metaphor_density",
-                    f"比喻密度 {density:.1f}/千字，超过建议值 {max_per_1000:.0f}/千字（仅提示）",
+                    f"比喻密度 {density:.1f}/千字，超过建议值 {max_per_1000:.0f}/千字",
                     idx,
                     (start, end),
                     para,
                     "删掉公共意象比喻，改成具体动作或器物细节",
-                    severity="minor",
+                    severity="major",
                 )
             )
 
@@ -300,6 +301,26 @@ def check_style(text: str, profile: Dict[str, Any]) -> List[Issue]:
     issues.extend(check_repetition(text))
 
     return issues
+
+
+def repeated_fragments(text: str, *, limit: int = 8, ngram: int = 6,
+                       min_count: int = 2) -> List[str]:
+    """v0.7.7：重复次数最高的句子/6-gram，作为下一拍的「禁用句」。"""
+    paragraphs = split_paragraphs(text or "")
+    if not paragraphs:
+        return []
+    counter: Counter = Counter()
+    for _start, _end, para in paragraphs:
+        for _s, _e, sentence in split_sentences(para):
+            key = _PUNCT_RE.sub("", sentence).strip()
+            if len(key) >= 8:
+                counter[key] += 1
+        chars = _PUNCT_RE.sub("", para)
+        for offset in range(max(0, len(chars) - ngram + 1)):
+            counter[chars[offset:offset + ngram]] += 1
+    rows = [(key, count) for key, count in counter.items() if count >= min_count]
+    rows.sort(key=lambda item: (-item[1], -len(item[0])))
+    return [key for key, _count in rows[:limit]]
 
 
 def repetition_report(text: str, *, ngram: int = 8, limit: int = 8) -> List[Dict[str, Any]]:
