@@ -154,11 +154,13 @@ def run(
     roles: Optional[Dict[str, Any]] = None,
     retrieval: Optional[Dict[str, Any]] = None,
     continue_on_failure: bool = False,
+    on_chapter: Optional[Callable[[ChapterResult], None]] = None,
 ) -> RunReport:
     """按章跑闭环。
 
     continue_on_failure=True（自检使用）时，单章失败或需要人工确认不会终止整轮，
     失败的章节以 status=failed 记入报告，便于一次跑完全部章节。
+    on_chapter 在每章跑完后立即回调（自检用它逐章复制已提交正文）。
     """
     store = ProjectStore(project_dir)
     if not store.exists():
@@ -189,6 +191,11 @@ def run(
             break
         report.chapters.append(result)
         report.cost_usd += result.cost_usd
+        if on_chapter:
+            try:
+                on_chapter(result)
+            except Exception:  # 回调失败不影响主流程
+                pass
         if result.status in ("needs_review", "degraded"):
             report.stopped_reason = f"chapter {chapter}: {result.status}"
             if continue_on_failure:

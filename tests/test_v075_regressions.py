@@ -321,7 +321,9 @@ def test_body_state_rejects_emotion_words():
     changes = {(item["char"], item["field"]): item["to"] for item in delta["state_changes"]}
     assert changes[("C-001", "body_state")] == "右臂受伤"
     assert "紧张" in changes[("C-001", "emotional_state")]
-    assert ("C-002", "body_state") not in changes
+    # v0.7.9：无法归入身体状态的值不再静默丢弃，而是置「未知」并保留原文
+    assert changes[("C-002", "body_state")] == "未知"
+    assert changes[("C-002", "physical_notes")] == "慌乱"
     assert changes[("C-002", "emotional_state")] == "慌乱"
     assert any(note.startswith("body_state_invalid") for note in notes)
 
@@ -329,6 +331,6 @@ def test_body_state_rejects_emotion_words():
 def test_version_is_0_7_8():
     from desktop import __version__ as desktop_version
 
-    assert __version__ == "0.7.8"
-    assert desktop_version == "0.7.8"
+    assert __version__ == "0.7.9"
+    assert desktop_version == "0.7.9"
     assert os.path.basename(__file__).startswith("test_v075")

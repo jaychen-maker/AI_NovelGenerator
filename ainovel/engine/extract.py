@@ -29,6 +29,7 @@ ALLOWED_STATE_FIELDS = {
     "status",
     "location",
     "body_state",
+    "physical_notes",
     "psychology",
     "emotional_state",
     "description",
@@ -305,6 +306,27 @@ def _split_body_state(value: Any) -> Tuple[str, str, List[str]]:
     return "，".join(body), "，".join(emotion), hits
 
 
+# v0.7.9：body_state 只接受身体状态的白名单词或「部位 + 症状」形态
+_BODY_STATE_WORDS = (
+    "健康", "受伤", "重伤", "轻伤", "擦伤", "淤青", "疲惫", "昏迷", "中毒",
+    "失血", "骨折", "发烧", "发热", "饥饿", "醉酒", "虚弱", "死亡", "失踪",
+    "瘫痪", "窒息", "痊愈", "康复",
+)
+_BODY_INJURY_WORDS = ("旧伤", "伤口", "刀伤", "枪伤", "绷带", "包扎", "疤痕")
+_BODY_PART_RE = re.compile(
+    r"(左|右)?(臂|胳膊|手臂|腿|脚|手指|手腕|肩|背|腰|头|额头|胸口|腹部|肋骨|膝|踝|腕|颈|喉咙|眼睛)")
+_BODY_SYMPTOM_RE = re.compile(r"(伤|血|痛|疼|麻|肿|烧|缠|包|缝|断|裂)")
+
+
+def _is_body_clause(clause: str) -> bool:
+    """v0.7.9：单句是否属于身体状态（白名单词或部位+症状形态）。"""
+    if any(word in clause for word in _BODY_STATE_WORDS):
+        return True
+    if any(word in clause for word in _BODY_INJURY_WORDS):
+        return True
+    return bool(_BODY_PART_RE.search(clause) and _BODY_SYMPTOM_RE.search(clause))
+
+
 def _participants_from_text(blob: str, chars: Dict[str, str]) -> List[str]:
     """v0.7.7：扫摘要/正文里出现的姓名与别名，返回对应人物 id（最多 4 个）。"""
     if not blob:
@@ -388,7 +410,30 @@ def normalize_delta(data: Dict[str, Any], chapter: int, *, source: str = "llm",
             notes.append("participants_name_match")
         event["participants"] = cleaned
 
+    # v0.7.9：LLM 没给 events 时也要落一条事件，participants 至少含本章 cast
+    if not payload["events"]:
+        l0 = data.get("l0") if isinstance(data.get("l0"), dict) else {}
+        summary = (str(l0.get("summary") or "").strip()
+                   or str((plan_row or {}).get("goal") or (plan_row or {}).get("title") or "").strip()
+                   or f"第{chapter}章")
+        participants = _participants_fallback(plan_row, chars, summary, text)
+        matched = [item for item in _participants_from_text(f"{summary} {text or ''}", chars)
+                   if item not in participants]
+        participants.extend(matched)
+        payload["events"] = [{
+            "summary": summary,
+            "participants": participants,
+            "location": str((plan_row or {}).get("location") or ""),
+            "fallback": True,
+        }]
+        notes.append("events_fallback")
+        if participants:
+            notes.append("participants_fallback")
+        if matched:
+            notes.append("participants_name_match")
+
     # v0.7.5：body_state 只许身体状态，情绪词移到 emotional_state 或丢弃
+    # v0.7.9：不匹配白名单/形态的 body_state 置「未知」，原文进 physical_notes
     changes: List[Dict[str, Any]] = []
     for change in payload["state_changes"]:
         if not isinstance(change, dict):
@@ -396,17 +441,24 @@ def normalize_delta(data: Dict[str, Any], chapter: int, *, source: str = "llm",
         if str(change.get("field") or "") != "body_state":
             changes.append(change)
             continue
-        body, emotion, hits = _split_body_state(change.get("to"))
-        if hits:
-            notes.append("body_state_invalid:" + "、".join(hits))
-            if body:
-                changes.append({**change, "to": body})
-            if emotion:
-                changes.append({**change, "field": "emotional_state", "to": emotion})
+        raw = str(change.get("to") or "").strip()
+        if not raw:
             continue
-        if not body:
-            continue
-        changes.append(change)
+        body, emotion, hits = _split_body_state(raw)
+        clauses = [item for item in body.split("，") if item.strip()]
+        valid = [item for item in clauses if _is_body_clause(item)]
+        invalid = [item for item in clauses if not _is_body_clause(item)]
+        if hits or invalid:
+            detail = "、".join(hits) if hits else "、".join(invalid)
+            notes.append(f"body_state_invalid:{detail}" if detail else "body_state_invalid")
+        if valid:
+            changes.append({**change, "to": "，".join(valid)})
+        else:
+            changes.append({**change, "to": "未知"})
+        if invalid or not valid:
+            changes.append({**change, "field": "physical_notes", "to": raw})
+        if emotion:
+            changes.append({**change, "field": "emotional_state", "to": emotion})
     payload["state_changes"] = changes
     payload["source"] = source
     return payload

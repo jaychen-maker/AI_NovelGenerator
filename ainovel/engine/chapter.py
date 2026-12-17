@@ -76,6 +76,34 @@ HARD_GATE_CODES = {"rule.dead_character", "rule.item_unavailable",
                    "rule.location_teleport", "rule.time_regression"}
 
 
+def _sig_text(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def _sig_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return -1
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return -1
+
+
+def _issue_signature(item: Any) -> Tuple[str, int, str, str]:
+    """v0.7.9：问题签名归一化（code/paragraph/severity/message），保证同类型、可重复排序。
+
+    审计里同一 code 可能既有段号 2 也有段号 None；签名直接排序会拿 None 和 int 比较，
+    在 7B 定稿时抛 TypeError。列表与 Issue 对象都要能转成可比较的定长元组。
+    """
+    if isinstance(item, dict):
+        code, paragraph = item.get("code"), item.get("paragraph")
+        severity, message = item.get("severity"), item.get("message")
+    else:
+        code, paragraph = getattr(item, "code", None), getattr(item, "paragraph", None)
+        severity, message = getattr(item, "severity", None), getattr(item, "message", None)
+    return (_sig_text(code), _sig_int(paragraph), _sig_text(severity), _sig_text(message))
+
+
 class ChapterRunner:
     def __init__(
         self,
@@ -1116,9 +1144,10 @@ class ChapterRunner:
         style_path = self.store.paths.p("drafts", f"{chapter:04d}.style.json")
         saved_audit = read_json(audit_path, {}) or {}
         # v0.7.6：缓存键要带上问题签名，否则新规则（如称谓检查）加了也不会重跑修订
-        current_sig = sorted((i.code, i.paragraph, i.severity) for i in report.issues)
-        saved_sig = sorted((i.get("code"), i.get("paragraph"), i.get("severity"))
-                           for i in saved_audit.get("issues") or [] if isinstance(i, dict))
+        # v0.7.9：签名先归一化再排序，段号 None 与数字混排不再抛 TypeError
+        current_sig = sorted(_issue_signature(i) for i in report.issues)
+        saved_sig = sorted(_issue_signature(i) for i in saved_audit.get("issues") or []
+                           if isinstance(i, dict))
         if (step.get("hash") == sha1_of(text) and step.get("rules") == RULE_SET_VERSION
                 and current_sig == saved_sig
                 and os.path.exists(audit_path) and os.path.exists(style_path)):

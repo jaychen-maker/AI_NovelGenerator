@@ -30,6 +30,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import __version__, api
+from .domain import ChapterResult
 from .engine.stages import DEFAULT_SEED, STAGES
 from .errors import AinovelError
 from .llm import probe
@@ -130,6 +131,20 @@ def build_retrieval(embed: Optional[Dict[str, Any]], llm_provider: str) -> Optio
 def default_out_dir(project_dir: str) -> str:
     root = os.path.abspath(os.path.expanduser(project_dir)).rstrip(os.sep)
     return root + "-report"
+
+
+def copy_committed_chapter(project_dir: str, out_dir: str, chapter: int) -> bool:
+    """v0.7.9：把项目里已定稿的章节正文复制到自检输出目录，逐章复制不攒到最后。"""
+    final = ProjectStore(project_dir).paths.final_md(chapter)
+    if not os.path.exists(final):
+        return False
+    text = read_text(final).strip()
+    if not text:
+        return False
+    directory = os.path.join(out_dir, "chapters")
+    os.makedirs(directory, exist_ok=True)
+    atomic_write_text(os.path.join(directory, f"{int(chapter):04d}.md"), text + "\n")
+    return True
 
 
 # --------------------------------------------------------------------------- 分类
@@ -340,6 +355,7 @@ def run_selftest(
     result: Dict[str, Any] = {
         "version": __version__,
         "ok": False,
+        "partial": False,
         "project_dir": project_dir,
         "out_dir": out_dir,
         "provider": {"kind": kind, "base_url": base_url, "model": model},
@@ -507,12 +523,22 @@ def run_selftest(
     step_started = time.monotonic()
     report = None
     run_error = ""
+    os.makedirs(os.path.join(out_dir, "chapters"), exist_ok=True)
+
+    def _on_chapter(chapter_result: Any) -> None:
+        # v0.7.9：每章 commit 后立即复制，后续章节崩了也不丢已提交正文
+        if getattr(chapter_result, "committed", False):
+            copy_committed_chapter(project_dir, out_dir, int(chapter_result.chapter))
+
     try:
         report = api.run(project_dir, chapters=list(range(1, chapters + 1)), resume=False,
                          roles=roles, retrieval=retrieval, on_event=on_event,
-                         continue_on_failure=True)
+                         continue_on_failure=True, on_chapter=_on_chapter)
     except Exception as error:
         run_error = f"{type(error).__name__}: {error}"
+    # 兜底再扫一遍：异常路径/续跑路径都可能已经有定稿章节
+    committed_copied = [chapter for chapter in range(1, chapters + 1)
+                        if copy_committed_chapter(project_dir, out_dir, chapter)]
     run_ok = bool(report and not report.stopped_reason and not run_error)
     _step(result["steps"], "章节定稿", run_ok,
           elapsed_ms=int((time.monotonic() - step_started) * 1000),
@@ -530,13 +556,19 @@ def run_selftest(
     for chapter in range(1, chapters + 1):
         chapter_result = results_by_chapter.get(chapter)
         if chapter_result is None:
-            continue
+            if chapter not in committed_copied:
+                continue
+            # v0.7.9：后续章节崩了，报告仍保留已定稿章节
+            chapter_result = ChapterResult(
+                chapter=chapter, status="committed", committed=True,
+                message="已提交；后续章节失败，自检保留本章结果")
         result["chapters"].append(chapter_metrics(project_dir, chapter, profile=profile,
                                                   result=chapter_result))
 
     texts = [item for item in result["chapters"] if item["words"] > 0]
     result["totals"] = {
         "chapters": len(result["chapters"]),
+        "target": chapters,
         "committed": sum(1 for item in result["chapters"] if item["committed"]),
         "words": sum(item["words"] for item in result["chapters"]),
         "elapsed_ms": int((time.monotonic() - started) * 1000),
@@ -560,6 +592,12 @@ def run_selftest(
     stopped = getattr(report, "stopped_reason", "") if report else ""
     result["ok"] = bool(run_ok and len(texts) == chapters
                         and all(item["committed"] for item in result["chapters"]))
+    # v0.7.9：有章节已定稿但整轮没完成 → 报告标「部分完成」，已提交正文照常交付
+    result["partial"] = bool(not result["ok"] and result["totals"]["committed"] > 0)
+    if result["partial"]:
+        result["warnings"].append(
+            f"部分完成：{result['totals']['committed']}/{chapters} 章已定稿，"
+            "其余章节失败，已保留已提交正文")
     if not result["ok"]:
         category = classify_failure(run_error or stopped, result["degraded"])
         category = category or "pipeline"
@@ -696,7 +734,13 @@ def build_report_html(result: Dict[str, Any]) -> str:
     ) or "<p class=\"muted\">没有正文</p>"
 
     verdict_class = "ok" if result.get("ok") else "bad"
-    verdict_text = "通过" if result.get("ok") else f"未通过 · {CATEGORY_LABELS.get(category, category)}"
+    if result.get("ok"):
+        verdict_text = "通过"
+    elif result.get("partial"):
+        verdict_text = (f"部分完成（{totals.get('committed', 0)}/{totals.get('target', 0)} 章已定稿，"
+                        "已保留已提交正文）")
+    else:
+        verdict_text = f"未通过 · {CATEGORY_LABELS.get(category, category)}"
     failure_block = ""
     if not result.get("ok"):
         raw_dir = str(result.get("raw_dir") or "")

@@ -2,9 +2,16 @@
 
 [中文文档](./README_zh-CN.md) | English
 
-> **Current version: v0.7.8.** The maintained app is the PySide6 desktop client +
+> **Current version: v0.7.9.** The maintained app is the PySide6 desktop client +
 > `ainovel` engine. See **[README_v0.6.md](./README_v0.6.md)** and
 > **[使用说明.md](./使用说明.md)** for the current install, features, and tests.
+> v0.7.9 fixes four issues from a real 7B run: revision-cache signatures normalize
+> code/paragraph/message before sorting (a None paragraph no longer raises
+> TypeError next to an int), empty LLM `events` get a fallback event built from
+> the chapter cast / summary / prose names so participants are never empty,
+> `body_state` only accepts a whitelist or body-part + symptom form (otherwise
+> `未知` plus the original text in `physical_notes`), and selftest copies each
+> committed chapter immediately so a later failure still yields a partial report.
 > v0.7.8 tightens the dedupe cap: the 20% limit now uses removed words over chapter
 > words (deleting one 31%-of-chapter paragraph is still capped), every merged or
 > removed paragraph lands in `drafts/NNNN.dedupe.json` with action, paragraph,

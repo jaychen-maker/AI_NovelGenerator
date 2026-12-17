@@ -1,4 +1,4 @@
-# ainovel v0.7.8 —— 去重封顶按字数、明细留痕、拍内重写阈值
+# ainovel v0.7.9 —— 7B 定稿崩溃、空 participants、body_state、自检部分成功
 
 v0.6 补齐 v0.5 留下的四块核心能力，让「写—改—对比—恢复」成为完整闭环；
 v0.6.1 修数据安全、流式终态、依赖体积与文档；
@@ -13,6 +13,21 @@ v0.7.5 脚手架过滤、身份硬事实、文风分可用性、补拍与去重�
 v0.7.6 规则类问题进自动修订，复读口径统一；
 v0.7.7 压正文重复、短章不再定稿。
 v0.7.8 去重封顶按字数算、封顶明细留痕、拍内重写不再过敏感。
+v0.7.9 修修订缓存签名崩溃、空 events、body_state 语义与自检部分成功。
+
+## v0.7.9 修复
+
+- **P0-1 定稿崩溃**：修订缓存签名把 code / paragraph / severity / message 全部归一化
+  （None→-1，数字→int，其余→str）后再排序；审计里段号既有 2 又有 None 时不再抛
+  `TypeError`，定稿与断点恢复都能正常走完。
+- **P0-2 participants 为空**：LLM 返回 events=[] 时，用本章 cast / L0 摘要 / 正文人名
+  生成一条 fallback 事件，participants 至少含 cast，落盘 delta 不再为空；记
+  `events_fallback` / `participants_fallback`，正文出现的配角名照常并入。
+- **P1-3 body_state 语义**：只接受白名单（健康/受伤/疲惫/昏迷/中毒/失血/骨折/发烧/
+  饥饿/醉酒/虚弱/死亡/失踪等）或「部位+症状」形态；不匹配时 body_state 置「未知」，
+  原文进 `physical_notes`，情绪拆到 `emotional_state`，记 `body_state_invalid`。
+- **P1-4 自检部分成功**：每章定稿后立即把正文复制到输出目录 `chapters/`；后续章节失败
+  时保留已提交章节并写部分报告与 metrics，报告标「部分完成」，退出码非 0。
 
 ## v0.7.8 修复
 

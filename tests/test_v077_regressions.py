@@ -242,6 +242,6 @@ def test_participants_include_supporting_character_names():
 def test_version_is_0_7_8():
     from desktop import __version__ as desktop_version
 
-    assert __version__ == "0.7.8"
-    assert desktop_version == "0.7.8"
+    assert __version__ == "0.7.9"
+    assert desktop_version == "0.7.9"
     assert os.path.basename(__file__).startswith("test_v077")

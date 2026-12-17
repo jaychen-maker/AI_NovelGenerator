@@ -536,5 +536,5 @@ def test_version_is_v070():
     import ainovel
     import desktop
 
-    assert ainovel.__version__ == "0.7.8"
-    assert desktop.__version__ == "0.7.8"
+    assert ainovel.__version__ == "0.7.9"
+    assert desktop.__version__ == "0.7.9"
